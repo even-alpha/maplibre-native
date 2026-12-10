@@ -40,7 +40,10 @@ void TerrainLayerTweaker::execute(LayerGroupBase& layerGroup, const PaintParamet
     // tiles at different zoom levels. ~1/5 of the tile's world width at this zoom,
     // matching maplibre-gl-js Terrain.getSkirtLength().
     const auto zoom = std::max(parameters.state.getZoom(), 0.0);
-    const float elevationOffset = static_cast<float>(util::M2PI * util::EARTH_RADIUS_M / std::pow(2.0, zoom) / 5.0);
+    // Longer while flat placeholder tiles sit beside tiles with DEM (RenderTerrain::getMinSkirtLength).
+    const float elevationOffset = std::max(
+        static_cast<float>(util::M2PI * util::EARTH_RADIUS_M / std::pow(2.0, zoom) / 5.0),
+        terrain->getMinSkirtLength());
 
     // Populate layer-level UBO with terrain properties
     auto& layerUniforms = layerGroup.mutableUniformBuffers();
