@@ -5,6 +5,7 @@
 #include <mln/util/size.hpp>
 #include <mln/util/color.hpp>
 
+#include <chrono>
 #include <functional>
 #include <map>
 #include <memory>
@@ -194,6 +195,7 @@ protected:
     // per-target (not global), an unrelated tile loading elsewhere no longer forces
     // this target to re-scan. Unset until the target has been evaluated once.
     std::optional<std::size_t> bakedSignature;
+    std::optional<std::chrono::steady_clock::time_point> worseSince;
 };
 
 } // namespace mln

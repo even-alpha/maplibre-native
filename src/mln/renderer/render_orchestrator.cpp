@@ -562,7 +562,9 @@ std::unique_ptr<RenderTree> RenderOrchestrator::createRenderTree(
         symbolBucketsChanged |= renderTreeParameters->placementChanged;
         if (renderTreeParameters->placementChanged) {
             Mutable<Placement> placement = Placement::create(updateParameters, placementController.getPlacement());
+            placement->setTerrain(renderTerrain.get());
             placement->placeLayers(layersNeedPlacement);
+            placement->setTerrain(nullptr);
             placementController.setPlacement(std::move(placement));
             crossTileSymbolIndex.pruneUnusedLayers(usedSymbolLayers);
             for (const auto& entry : renderSources) {
@@ -581,7 +583,9 @@ std::unique_ptr<RenderTree> RenderOrchestrator::createRenderTree(
         if (renderTreeParameters->placementChanged) {
             Mutable<Placement> placement = Placement::create(updateParameters);
             placement->collectPlacedSymbolData(placedSymbolDataCollected);
+            placement->setTerrain(renderTerrain.get());
             placement->placeLayers(layersNeedPlacement);
+            placement->setTerrain(nullptr);
             placementController.setPlacement(std::move(placement));
         }
         crossTileSymbolIndex.reset();

@@ -142,6 +142,8 @@ public:
 
     const RetainedQueryData& getQueryData(uint32_t bucketInstanceId) const;
 
+    void setTerrain(const RenderTerrain* terrain_) { placementTerrain = terrain_; }
+
     // Public constructors are required for makeMutable(), shall not be called directly.
     Placement();
     Placement(std::shared_ptr<const UpdateParameters>, std::optional<Immutable<Placement>> prevPlacement);
@@ -190,6 +192,7 @@ protected:
 
     std::shared_ptr<const UpdateParameters> updateParameters;
     CollisionIndex collisionIndex;
+    const RenderTerrain* placementTerrain = nullptr;
 
     style::TransitionOptions transitionOptions;
 
