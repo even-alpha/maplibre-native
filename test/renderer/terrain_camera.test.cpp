@@ -5,11 +5,14 @@
 #include <mln/gfx/headless_frontend.hpp>
 #include <mln/map/camera.hpp>
 #include <mln/map/map_options.hpp>
+#include <mln/math/angles.hpp>
 #include <mln/style/style.hpp>
+#include <mln/util/constants.hpp>
 #include <mln/util/image.hpp>
 #include <mln/util/run_loop.hpp>
 #include <mln/util/chrono.hpp>
 
+#include <cmath>
 #include <thread>
 
 using namespace mln;
@@ -87,6 +90,8 @@ struct TerrainCameraTest {
         }
         return altitude;
     }
+
+    vec3 eye() const { return *map.getFreeCameraOptions().position; }
 };
 
 } // namespace
@@ -99,6 +104,69 @@ TEST(TerrainCamera, CentreRidesTheTerrainSurface) {
 
     const double settled = test.renderAndGetAltitude(8);
     EXPECT_NEAR(settled, plateauMeters, 5.0);
+}
+
+// A camera placed by its altitude above sea level over high ground starts inside the ground. The
+// tile cover then found every tile above the camera and asked for none, the DEM that would lift the
+// camera onto the ground included, so the clamp never learned of the ground and the camera stayed
+// under it. The cover falls back to the flat footprint, the DEM stays, and the clamp lifts the camera.
+TEST(TerrainCamera, ACameraStartingInsideTheGroundIsLiftedOntoIt) {
+    TerrainCameraTest test;
+    test.map.setCenterClampedToGround(true);
+    // Opened at sea-level altitude over the 1,000 m plateau, close in: the eye is a few hundred
+    // meters up, under the ground.
+    test.map.jumpTo(CameraOptions().withZoom(15.0).withPitch(60.0));
+    const auto eyeMeters = [&] {
+        const double mercatorToMeters = util::M2PI * util::EARTH_RADIUS_M * std::cos(util::deg2rad(47.2692));
+        return test.eye()[2] * mercatorToMeters;
+    };
+    ASSERT_LT(eyeMeters(), plateauMeters) << "the camera starts inside the ground";
+
+    test.renderAndGetAltitude(20);
+    EXPECT_NEAR(*test.map.getCameraOptions({}).centerAltitude, plateauMeters, 5.0);
+    EXPECT_GT(eyeMeters(), plateauMeters) << "the camera is above the ground";
+}
+
+// alpha-mobile#534: one far camera jump (zoom 9 to 17/18 in the app) turned the whole map black until
+// the camera came back to a coarser zoom. The view before the jump had a lot of DEM loaded and its
+// centre on low ground, so the clamp had the centre altitude at that low ground. The jump landed on
+// ground that was already loaded (it sits in the same coarse DEM tiles) but was higher than the eye,
+// so the elevated tile cover came back empty: no tile requests, nothing drawn, and the camera never
+// learned of the ground it was under. Here the world is two z2 DEM tiles, sea level in the west and a
+// 1,000 m plateau in the east; the view at zoom 2 is centred on the sea and shows both, and the jump
+// lands on the plateau at zoom 17.
+TEST(TerrainCamera, AFarJumpOntoLoadedHighGroundIsLiftedOntoIt) {
+    TerrainCameraTest test;
+    const std::string sea = makeFlatDEMTile(1, 134, 160);
+    const std::string plateau = makeFlatDEMTile(1, 173, 176);
+    // The plateau is the tile column that holds Innsbruck (z2 x=2, from 0 to 90 degrees east).
+    test.fileSource->tileResponse = [&](const Resource& resource) {
+        Response res;
+        const bool east = resource.url.find("-2-") != std::string::npos;
+        res.data = std::make_shared<std::string>(east ? plateau : sea);
+        return res;
+    };
+    test.map.setCenterClampedToGround(true);
+    // Unlike renderAndGetAltitude, a frame never waits for the loop to have work: with the bug there
+    // is none, the map asks for nothing, and runOnce would block for good.
+    const auto render = [&](int frames) {
+        for (int i = 0; i < frames; ++i) {
+            test.loop.invoke([] {});
+            test.loop.runOnce();
+            test.frontend.render(test.map);
+        }
+    };
+
+    // Zoom 2 from over the sea, wide enough to take in the plateau tile as well.
+    test.map.jumpTo(CameraOptions().withCenter(LatLng{47.2692, -5.0}).withZoom(2.0).withPitch(0.0));
+    render(6);
+    ASSERT_NEAR(*test.map.getCameraOptions({}).centerAltitude, 0.0, 5.0) << "the centre rides the sea";
+
+    // The far jump, close in over the plateau.
+    test.map.jumpTo(CameraOptions().withCenter(LatLng{47.2692, 11.4041}).withZoom(17.0).withPitch(0.0));
+    render(14);
+    EXPECT_NEAR(*test.map.getCameraOptions({}).centerAltitude, plateauMeters, 5.0)
+        << "the camera is lifted onto the ground it jumped to";
 }
 
 // The historical worry about a terrain-anchored centre was that raising it re-samples a new
@@ -171,4 +239,100 @@ TEST(TerrainCamera, ClampLeavesARunningAnimationToFinish) {
     EXPECT_NEAR(camera.center->latitude(), target.latitude(), 1e-6);
     // ...and the clamp resumes once the animation is over.
     EXPECT_NEAR(*camera.centerAltitude, 2000.0, 5.0);
+}
+
+namespace {
+
+// A red fill over the whole world, draped on terrain from a DEM that goes down to zoom 10, so a
+// zoom out asks for DEM tiles the view before it never loaded.
+const char* drapedFillOverDeepDEMStyle = R"STYLE({
+  "version": 8,
+  "sources": {
+    "dem": {
+      "type": "raster-dem",
+      "tiles": ["http://example.com/{z}-{x}-{y}.png"],
+      "encoding": "mapbox",
+      "maxzoom": 10,
+      "tileSize": 512
+    },
+    "world": {
+      "type": "geojson",
+      "data": {
+        "type": "Polygon",
+        "coordinates": [[[-180, -85], [180, -85], [180, 85], [-180, 85], [-180, -85]]]
+      }
+    }
+  },
+  "terrain": {"source": "dem", "exaggeration": 1.0},
+  "layers": [{"id": "world", "type": "fill", "source": "world", "paint": {"fill-color": "#ff0000"}}]
+})STYLE";
+
+// The share of the frame the red fill covers.
+double redShare(const PremultipliedImage& image) {
+    size_t red = 0;
+    const size_t pixels = image.size.width * image.size.height;
+    for (size_t i = 0; i < pixels; ++i) {
+        const uint8_t* px = image.data.get() + i * 4;
+        red += (px[0] > 200 && px[1] < 60 && px[2] < 60 && px[3] == 255) ? 1 : 0;
+    }
+    return static_cast<double>(red) / static_cast<double>(pixels);
+}
+
+} // namespace
+
+// alpha-mobile#715: with terrain on, zooming out while the DEM server failed (503 for every DEM
+// tile) turned the whole map black, and it stayed black. The DEM source then had no tile to
+// render at all, and the terrain returned before meshing the new view: its tiles got no terrain
+// drawable, and draped layers are drawn only through those, so nothing but the clear colour
+// showed. The view is now meshed flat, at sea level, on the placeholder DEM while the DEM fails,
+// and goes back to 3D once DEM tiles load again.
+TEST(TerrainCamera, TheMapStillDrawsWhileTheDEMFails) {
+#if MLN_RENDER_BACKEND_METAL
+    GTEST_SKIP() << "continuous headless rendering stalls on Metal";
+#endif
+    TerrainCameraTest test{MapMode::Continuous};
+    bool demFails = false;
+    test.fileSource->tileResponse = [&](const Resource&) {
+        Response res;
+        if (demFails) {
+            res.error = std::make_unique<Response::Error>(Response::Error::Reason::Server, "503");
+        } else {
+            res.data = std::make_shared<std::string>(test.tile);
+        }
+        return res;
+    };
+    test.map.getStyle().loadJSON(drapedFillOverDeepDEMStyle);
+    test.map.setCenterClampedToGround(true);
+    const auto render = [&](int frames) {
+        for (int i = 0; i < frames; ++i) {
+            test.renderFrame();
+            std::this_thread::sleep_for(Milliseconds(50));
+        }
+    };
+
+    // Close in with the DEM answering: 3D, the centre on the plateau.
+    test.map.jumpTo(CameraOptions().withCenter(LatLng{47.2692, 11.4041}).withZoom(6.0).withPitch(0.0));
+    render(16);
+    ASSERT_NEAR(*test.map.getCameraOptions({}).centerAltitude, plateauMeters, 5.0);
+    ASSERT_GT(redShare(test.frontend.readStillImage()), 0.9);
+
+    // The DEM fails, then the map zooms out to where no DEM tile was loaded.
+    demFails = true;
+    test.map.jumpTo(CameraOptions().withZoom(2.0));
+    render(16);
+    EXPECT_GT(redShare(test.frontend.readStillImage()), 0.9) << "the map is drawn, flat";
+    EXPECT_NEAR(*test.map.getCameraOptions({}).centerAltitude, 0.0, 5.0) << "the centre is on the flat surface";
+
+    // Close in, still failing, where no DEM was ever loaded: the flat tiles lie at sea level. The
+    // placeholder DEM used to decode to -10000 m, which dropped them out of a close view.
+    test.map.jumpTo(CameraOptions().withCenter(LatLng{-33.8688, 151.2093}).withZoom(14.0));
+    render(16);
+    EXPECT_GT(redShare(test.frontend.readStillImage()), 0.9) << "the flat tiles fill the view";
+
+    // The DEM answers again: tiles that load are drawn in 3D.
+    demFails = false;
+    test.map.jumpTo(CameraOptions().withCenter(LatLng{47.2692, 11.4041}).withZoom(3.0));
+    render(16);
+    EXPECT_GT(redShare(test.frontend.readStillImage()), 0.9);
+    EXPECT_NEAR(*test.map.getCameraOptions({}).centerAltitude, plateauMeters, 5.0) << "back in 3D";
 }
