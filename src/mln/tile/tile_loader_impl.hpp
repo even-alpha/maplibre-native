@@ -14,6 +14,12 @@ inline std::exception_ptr getCantLoadTileError() {
     return std::make_exception_ptr(std::runtime_error("Can't load tile."));
 }
 
+/// The failures the online file source retries an open request after (http::errorRetryTimeout).
+inline bool retriesOnError(Response::Error::Reason reason) {
+    return reason == Response::Error::Reason::Server || reason == Response::Error::Reason::Connection ||
+           reason == Response::Error::Reason::RateLimit;
+}
+
 template <typename T>
 TileLoader<T>::TileLoader(T& tile_,
                           const OverscaledTileID& id,
@@ -207,7 +213,13 @@ void TileLoader<T>::loadFromNetwork() {
                 std::shared_lock<std::shared_mutex> lock(shared_->requestLock, std::adopt_lock);
                 if (shared_->aborted) return;
 
-                request.reset();
+                // A request that failed on a server or connection error or a rate limit stays
+                // open: the file source retries it with its back-off and calls back again.
+                // Dropping it left the tile failed until it left the view and came back, so
+                // terrain whose DEM server had recovered stayed flat (alpha-mobile#715).
+                if (!res.error || !retriesOnError(res.error->reason)) {
+                    request.reset();
+                }
                 loadedData(res, Resource::LoadingMethod::NetworkOnly);
                 break;
             }
