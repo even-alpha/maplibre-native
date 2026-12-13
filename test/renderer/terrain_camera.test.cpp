@@ -336,3 +336,56 @@ TEST(TerrainCamera, TheMapStillDrawsWhileTheDEMFails) {
     EXPECT_GT(redShare(test.frontend.readStillImage()), 0.9);
     EXPECT_NEAR(*test.map.getCameraOptions({}).centerAltitude, plateauMeters, 5.0) << "back in 3D";
 }
+
+// alpha-mobile#715: a close tilted view drawn flat at sea level while the DEM failed went black when
+// the DEM came back. The ground then stood above the eye, and the clamp, which keeps the eye where it
+// is and slides only the centre, left the camera inside the ground. The camera now rises with the
+// ground, keeping its distance, pitch and bearing.
+TEST(TerrainCamera, ATiltedViewRisesWithTheGroundWhenTheDEMRecovers) {
+#if MLN_RENDER_BACKEND_METAL
+    GTEST_SKIP() << "continuous headless rendering stalls on Metal";
+#endif
+    TerrainCameraTest test{MapMode::Continuous};
+    bool demFails = true;
+    test.fileSource->tileResponse = [&](const Resource&) {
+        Response res;
+        if (demFails) {
+            res.error = std::make_unique<Response::Error>(Response::Error::Reason::Server, "503");
+        } else {
+            res.data = std::make_shared<std::string>(test.tile);
+        }
+        return res;
+    };
+    test.map.getStyle().loadJSON(drapedFillOverDeepDEMStyle);
+    test.map.setCenterClampedToGround(true);
+    const auto render = [&](int frames) {
+        for (int i = 0; i < frames; ++i) {
+            test.renderFrame();
+            std::this_thread::sleep_for(Milliseconds(50));
+        }
+    };
+    const auto eyeMeters = [&] {
+        const double mercatorToMeters = util::M2PI * util::EARTH_RADIUS_M * std::cos(util::deg2rad(47.2692));
+        return test.eye()[2] * mercatorToMeters;
+    };
+
+    // Close in and tilted over the 1,000 m plateau while every DEM request fails: drawn flat.
+    const CameraOptions view =
+        CameraOptions().withCenter(LatLng{47.2692, 11.4041}).withZoom(15.0).withPitch(60.0).withBearing(30.0);
+    test.map.jumpTo(view);
+    render(16);
+    ASSERT_GT(redShare(test.frontend.readStillImage()), 0.9) << "the map is drawn, flat";
+    ASSERT_NEAR(*test.map.getCameraOptions({}).centerAltitude, 0.0, 5.0);
+    ASSERT_LT(eyeMeters(), plateauMeters) << "the plateau will stand above the eye";
+
+    // The DEM answers again, the camera still.
+    demFails = false;
+    render(24);
+    const CameraOptions camera = test.map.getCameraOptions({});
+    EXPECT_NEAR(*camera.centerAltitude, plateauMeters, 5.0) << "the camera rose with the ground";
+    EXPECT_GT(eyeMeters(), plateauMeters) << "the eye is above the ground";
+    EXPECT_NEAR(*camera.zoom, *view.zoom, 1e-6);
+    EXPECT_NEAR(*camera.pitch, *view.pitch, 1e-6);
+    EXPECT_NEAR(*camera.bearing, *view.bearing, 1e-6);
+    EXPECT_GT(redShare(test.frontend.readStillImage()), 0.9) << "the map is drawn, not black";
+}
