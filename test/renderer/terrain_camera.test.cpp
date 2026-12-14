@@ -337,6 +337,55 @@ TEST(TerrainCamera, TheMapStillDrawsWhileTheDEMFails) {
     EXPECT_NEAR(*test.map.getCameraOptions({}).centerAltitude, plateauMeters, 5.0) << "back in 3D";
 }
 
+// alpha-mobile#715 with a Terrarium DEM. Tiles drawn flat before any DEM tile decoded hold sea level
+// in the default (Mapbox) encoding, which decodes to about -32,500 m in Terrarium. Once a DEM tile
+// decodes and the encoding is known, those flat tiles are rebuilt with a Terrarium placeholder;
+// otherwise they sank out of a close view and showed black. The view straddles longitude 0: DEM
+// tiles west of it (and any tile reaching across it) keep failing, the ones east of it load.
+TEST(TerrainCamera, FlatTilesFollowTheDEMEncodingOnceKnown) {
+#if MLN_RENDER_BACKEND_METAL
+    GTEST_SKIP() << "continuous headless rendering stalls on Metal";
+#endif
+    TerrainCameraTest test{MapMode::Continuous};
+    // Terrarium decodes R * 256 + G + B / 256 - 32768, so a 1,000 m plateau is RGB(131, 232, 0).
+    const std::string terrariumPlateau = makeFlatDEMTile(131, 232, 0);
+    bool eastLoads = false;
+    test.fileSource->tileResponse = [&](const Resource& resource) {
+        Response res;
+        const auto& tile = *resource.tileData;
+        const bool east = tile.z > 0 && tile.x >= (1 << tile.z) / 2;
+        if (eastLoads && east) {
+            res.data = std::make_shared<std::string>(terrariumPlateau);
+        } else {
+            res.error = std::make_unique<Response::Error>(Response::Error::Reason::Server, "503");
+        }
+        return res;
+    };
+    std::string style = drapedFillOverDeepDEMStyle;
+    const std::string mapbox = R"("encoding": "mapbox")";
+    style.replace(style.find(mapbox), mapbox.size(), R"("encoding": "terrarium")");
+    test.map.getStyle().loadJSON(style);
+    test.map.setCenterClampedToGround(true);
+    const auto render = [&](int frames) {
+        for (int i = 0; i < frames; ++i) {
+            test.renderFrame();
+            std::this_thread::sleep_for(Milliseconds(50));
+        }
+    };
+
+    // Close in, centred just west of longitude 0, every DEM request failing: drawn flat on the
+    // placeholder made before the encoding is known.
+    test.map.jumpTo(CameraOptions().withCenter(LatLng{47.2692, -0.001}).withZoom(14.0).withPitch(0.0));
+    render(16);
+    ASSERT_GT(redShare(test.frontend.readStillImage()), 0.9) << "the map is drawn, flat";
+
+    // The DEM east of longitude 0 answers: those tiles rise, and the Terrarium encoding is known.
+    eastLoads = true;
+    render(24);
+    EXPECT_GT(redShare(test.frontend.readStillImage()), 0.9) << "the flat tiles west of 0 are still in view";
+    EXPECT_NEAR(*test.map.getCameraOptions({}).centerAltitude, 0.0, 5.0) << "the centre is on the flat side";
+}
+
 // alpha-mobile#715: a close tilted view drawn flat at sea level while the DEM failed went black when
 // the DEM came back. The ground then stood above the eye, and the clamp, which keeps the eye where it
 // is and slides only the centre, left the camera inside the ground. The camera now rises with the
