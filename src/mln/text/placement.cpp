@@ -278,7 +278,12 @@ JointPlacement Placement::placeSymbol(const SymbolInstance& symbolInstance, cons
         return kUnplaced;
     }
     const SymbolBucket& bucket = ctx.getBucket();
-    const mat4& posMatrix = ctx.getRenderTile().matrix;
+    mat4 posMatrix = ctx.getRenderTile().matrix;
+    if (placementTerrain && placementTerrain->isEnabled()) {
+        const Point<float>& anchor = symbolInstance.getAnchor().point;
+        const float elevation = placementTerrain->getElevationWithExaggeration(ctx.getRenderTile().id, anchor.x, anchor.y);
+        matrix::translate(posMatrix, posMatrix, 0, 0, elevation);
+    }
     const auto& collisionGroup = ctx.collisionGroup;
     auto variableTextAnchors = symbolInstance.getTextAnchors();
     textBoxes.clear();
