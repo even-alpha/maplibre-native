@@ -700,9 +700,13 @@ bool RenderTerrain::normalizeTileCoordinates(UnwrappedTileID& tileID, float& x, 
     return true;
 }
 
-float RenderTerrain::getElevation(const UnwrappedTileID& tileID_, float x, float y) const {
+float RenderTerrain::getElevation(const UnwrappedTileID& tileID, float x, float y) const {
+    return findElevation(tileID, x, y).value_or(0.0f);
+}
+
+std::optional<float> RenderTerrain::findElevation(const UnwrappedTileID& tileID_, float x, float y) const {
     if (!demSource) {
-        return 0.0f;
+        return std::nullopt;
     }
 
     UnwrappedTileID tileID = tileID_;
@@ -723,21 +727,21 @@ float RenderTerrain::getElevation(const UnwrappedTileID& tileID_, float x, float
         }
     }
     if (!demRenderTile) {
-        return 0.0f;
+        return std::nullopt;
     }
 
     const auto& tile = demRenderTile->getTile();
     if (tile.kind != Tile::Kind::RasterDEM) {
-        return 0.0f;
+        return std::nullopt;
     }
     auto* demTile = const_cast<RasterDEMTile*>(static_cast<const RasterDEMTile*>(&tile));
     auto* bucket = demTile->getBucket();
     if (!bucket) {
-        return 0.0f;
+        return std::nullopt;
     }
     const auto& demData = bucket->getDEMData();
     if (!demData.getImagePtr() || demData.dim <= 0) {
-        return 0.0f;
+        return std::nullopt;
     }
 
     // Map the tile-local coordinate into the (possibly ancestor) DEM tile
@@ -768,8 +772,12 @@ float RenderTerrain::getElevationWithExaggeration(const UnwrappedTileID& tileID,
 }
 
 double RenderTerrain::getElevationForLatLng(const LatLng& latLng) const {
+    return findElevationForLatLng(latLng).value_or(0.0);
+}
+
+std::optional<double> RenderTerrain::findElevationForLatLng(const LatLng& latLng) const {
     if (!demSource) {
-        return 0.0;
+        return std::nullopt;
     }
 
     // Sample as deep as the finest DEM tile loaded: getElevation walks up to the closest
@@ -782,7 +790,7 @@ double RenderTerrain::getElevationForLatLng(const LatLng& latLng) const {
         }
     }
     if (sampleZoom < 0) {
-        return 0.0;
+        return std::nullopt;
     }
 
     const double n = std::pow(2.0, sampleZoom);
@@ -800,7 +808,15 @@ double RenderTerrain::getElevationForLatLng(const LatLng& latLng) const {
     const UnwrappedTileID sampleTile(static_cast<uint8_t>(sampleZoom), tx, ty);
     const auto localX = static_cast<float>((fx - static_cast<double>(tx)) * util::EXTENT);
     const auto localY = static_cast<float>((fy - static_cast<double>(ty)) * util::EXTENT);
-    return getElevationWithExaggeration(sampleTile, localX, localY);
+    const auto elevation = findElevation(sampleTile, localX, localY);
+    if (!elevation) {
+        return std::nullopt;
+    }
+    return static_cast<double>(*elevation * getExaggeration());
+}
+
+bool RenderTerrain::isDEMLoading() const {
+    return demSource && !demSource->isLoaded();
 }
 
 std::optional<RenderTerrain::TerrainData> RenderTerrain::getTerrainData(const UnwrappedTileID& tileID) const {

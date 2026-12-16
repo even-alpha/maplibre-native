@@ -886,3 +886,46 @@ TEST(TerrainCamera, ATiltedViewRisesWithTheGroundWhenTheDEMRecovers) {
     EXPECT_NEAR(*camera.bearing, *view.bearing, 1e-6);
     EXPECT_GT(redShare(test.frontend.readStillImage()), 0.9) << "the map is drawn, not black";
 }
+
+// alpha-mobile#715 on a device: a close tilted view raised onto a summit when its DEM loaded fell
+// back to sea level on the next frame. Looking past the summit, the line of sight ran into a DEM
+// tile that had only just come into view, read its missing data as 0 m, met "the ground" at sea
+// level, and the clamp lowered the camera there. Here the world east of longitude 0 never answers;
+// the camera stands on the plateau with its centre just west of it, looking east.
+TEST(TerrainCamera, GroundStillLoadingAlongTheLineOfSightLeavesTheCameraWhereItIs) {
+#if MLN_RENDER_BACKEND_METAL
+    GTEST_SKIP() << "continuous headless rendering stalls on Metal";
+#endif
+    TerrainCameraTest test{MapMode::Continuous};
+    test.fileSource->tileResponse = [&](const Resource& resource) -> std::optional<Response> {
+        const auto& tile = *resource.tileData;
+        if (tile.z > 0 && tile.x >= (1u << tile.z) / 2) {
+            return std::nullopt; // east of longitude 0: still loading
+        }
+        Response res;
+        res.data = std::make_shared<std::string>(test.tile);
+        return res;
+    };
+    test.map.setCenterClampedToGround(true);
+    const auto render = [&](int frames) {
+        for (int i = 0; i < frames; ++i) {
+            test.renderFrame();
+            std::this_thread::sleep_for(Milliseconds(50));
+        }
+    };
+
+    // Well west of longitude 0: the line of sight meets the plateau at the centre.
+    test.map.jumpTo(
+        CameraOptions().withCenter(LatLng{47.2692, -10.0}).withZoom(6.0).withPitch(60.0).withBearing(90.0));
+    render(16);
+    ASSERT_NEAR(*test.map.getCameraOptions({}).centerAltitude, plateauMeters, 5.0);
+
+    // The centre a few metres short of the tiles still loading: past it, the line of sight runs
+    // over ground with no height yet.
+    const LatLng edge{47.2692, -0.0001};
+    test.map.jumpTo(CameraOptions().withCenter(edge).withCenterAltitude(plateauMeters));
+    render(16);
+    const CameraOptions camera = test.map.getCameraOptions({});
+    EXPECT_NEAR(*camera.centerAltitude, plateauMeters, 5.0) << "the camera did not drop to sea level";
+    EXPECT_NEAR(camera.center->longitude(), edge.longitude(), 1e-6) << "nor did the centre slide";
+}

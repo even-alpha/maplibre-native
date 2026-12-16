@@ -115,6 +115,9 @@ private:
     /// post an observer message every frame.
     double lastReportedCenterElevation = 0.0;
     double previousCenterElevation = 0.0;
+    /// Bounded follow-up frames for a centre height that changed and has not held for the two
+    /// frames it needs before it is reported.
+    int centerElevationRetryFrames = 4;
 
     enum class RenderState {
         Never,

@@ -153,6 +153,12 @@ public:
     float getElevation(const UnwrappedTileID& tileID, float x, float y) const;
 
     /**
+     * @brief Like getElevation, but tells "no DEM data here" apart from sea level
+     * @return Elevation in meters, or nothing when no loaded DEM tile covers the coordinate
+     */
+    std::optional<float> findElevation(const UnwrappedTileID& tileID, float x, float y) const;
+
+    /**
      * @brief Get elevation with exaggeration applied
      * @param tileID The tile containing the coordinate
      * @param x X coordinate within the tile
@@ -172,6 +178,21 @@ public:
      * @return height in metres of the rendered surface, or 0 when no DEM covers it
      */
     double getElevationForLatLng(const LatLng& latLng) const;
+
+    /**
+     * @brief Like getElevationForLatLng, but tells "no DEM data here" apart from sea level
+     * @return height in metres of the rendered surface, or nothing when no loaded DEM tile
+     * covers the position
+     */
+    std::optional<double> findElevationForLatLng(const LatLng& latLng) const;
+
+    /**
+     * @brief Whether the DEM source still has tiles waiting for their first response
+     *
+     * Ground without DEM data is drawn flat at sea level either way. While this is true that
+     * may be because its tile has not loaded yet, not because it failed.
+     */
+    bool isDEMLoading() const;
 
     /**
      * @brief Get the terrain exaggeration multiplier
