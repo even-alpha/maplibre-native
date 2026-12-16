@@ -15,6 +15,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <map>
 #include <thread>
 
 using namespace mln;
@@ -55,10 +56,25 @@ const char* terrainStyle = R"STYLE({
   "layers": []
 })STYLE";
 
+// Counts the network requests made for each URL; the stub answers them as usual.
+class RequestCountingFileSource : public StubFileSource {
+public:
+    using StubFileSource::StubFileSource;
+
+    std::unique_ptr<AsyncRequest> request(const Resource& resource, Callback callback) override {
+        if (resource.loadingMethod == Resource::LoadingMethod::NetworkOnly) {
+            ++networkRequests[resource.url];
+        }
+        return StubFileSource::request(resource, std::move(callback));
+    }
+
+    std::map<std::string, int> networkRequests;
+};
+
 struct TerrainCameraTest {
     util::RunLoop loop;
-    std::shared_ptr<StubFileSource> fileSource = std::make_shared<StubFileSource>(ResourceOptions::Default(),
-                                                                                  ClientOptions());
+    std::shared_ptr<RequestCountingFileSource> fileSource = std::make_shared<RequestCountingFileSource>(
+        ResourceOptions::Default(), ClientOptions());
     std::string tile = makeFlatDEMTile();
     HeadlessFrontend frontend{{256, 256}, 1};
     MapAdapter map;
@@ -928,4 +944,32 @@ TEST(TerrainCamera, GroundStillLoadingAlongTheLineOfSightLeavesTheCameraWhereItI
     const CameraOptions camera = test.map.getCameraOptions({});
     EXPECT_NEAR(*camera.centerAltitude, plateauMeters, 5.0) << "the camera did not drop to sea level";
     EXPECT_NEAR(camera.center->longitude(), edge.longitude(), 1e-6) << "nor did the centre slide";
+}
+
+// alpha-mobile#715 on a device: with the DEM failing, a close view asked for each failing z14 DEM
+// tile about every second instead of backing off to 30 s. The tile was loaded several times over:
+// the pyramid keyed DEM tiles by overscaled zoom, and the parent ascent from the failed tile made
+// it again at each overscaled zoom down to its own, each with its own request and back-off. Here
+// the DEM goes to zoom 2 and the view is at zoom 6, so its DEM tiles are shown overscaled.
+TEST(TerrainCamera, AFailingDEMTileIsRequestedOnce) {
+#if MLN_RENDER_BACKEND_METAL
+    GTEST_SKIP() << "continuous headless rendering stalls on Metal";
+#endif
+    TerrainCameraTest test{MapMode::Continuous};
+    test.fileSource->tileResponse = [](const Resource&) {
+        Response res;
+        res.error = std::make_unique<Response::Error>(Response::Error::Reason::Server, "503");
+        return res;
+    };
+    test.map.jumpTo(CameraOptions().withCenter(LatLng{47.2692, 11.4041}).withZoom(6.0).withPitch(0.0));
+    for (int i = 0; i < 16; ++i) {
+        test.renderFrame();
+        std::this_thread::sleep_for(Milliseconds(50));
+    }
+
+    // The stub answers an open request again every millisecond, so a retry is not a new request.
+    ASSERT_FALSE(test.fileSource->networkRequests.empty());
+    for (const auto& [url, count] : test.fileSource->networkRequests) {
+        EXPECT_EQ(count, 1) << url << " was requested by more than one tile";
+    }
 }
