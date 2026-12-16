@@ -509,7 +509,9 @@ void OnlineFileRequest::schedule(Duration timeout) {
 Duration OnlineFileRequest::getUpdateInterval(std::optional<Timestamp> expires) const {
     // Calculate a timeout that depends on how many
     // consecutive errors we've encountered, and on the expiration time, if present.
-    Duration errorRetryTimeout = http::errorRetryTimeout(failedRequestReason, failedRequests, retryAfter);
+    Duration errorRetryTimeout = resource.kind == Resource::Kind::Tile
+                                     ? http::tileErrorRetryTimeout(failedRequestReason, failedRequests, retryAfter)
+                                     : http::errorRetryTimeout(failedRequestReason, failedRequests, retryAfter);
     Duration expirationTimeout = std::max(http::expirationTimeout(std::move(expires), expiredRequests),
                                           resource.minimumUpdateInterval);
     return std::min(errorRetryTimeout, expirationTimeout);
