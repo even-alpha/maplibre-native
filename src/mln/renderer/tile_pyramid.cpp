@@ -122,8 +122,13 @@ void TilePyramid::update(const std::vector<Immutable<style::LayerProperties>>& l
     if (std::cmp_greater_equal(overscaledZoom, zoomRange.min)) {
         int32_t idealZoom = std::min<int32_t>(zoomRange.max, overscaledZoom);
 
-        // Make sure we're not reparsing overzoomed raster tiles.
-        if (type == SourceType::Raster) {
+        // Make sure we're not reparsing overzoomed raster tiles. A DEM tile's data does not depend
+        // on the zoom it is shown at either, as in GL JS. Keyed by overscaled zoom, the parent
+        // ascent from a failed DEM tile created the same tile again at every overscaled zoom down
+        // to its own, each with its own request and back-off, and any zoom change keyed them anew:
+        // a failing DEM tile was requested about every second instead of backing off to 30 s
+        // (alpha-mobile#715).
+        if (type == SourceType::Raster || type == SourceType::RasterDEM) {
             tileZoom = idealZoom;
         }
 
