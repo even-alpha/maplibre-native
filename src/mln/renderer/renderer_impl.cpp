@@ -60,13 +60,7 @@ namespace {
 // its centre along that line to this height (keeping the view), so reporting the height under
 // the current centre instead made it hop between points on steep ground: each hop moved the
 // centre onto ground of another height, a cycle that never settled and flipped the tile cover.
-//
-// Nothing while the line passes over ground whose DEM tile is still loading. That ground is drawn
-// flat at sea level until it loads, and reading it as 0 m put the meeting point at sea level: a
-// close tilted view the clamp had just raised onto a summit looked past it into a tile that had
-// only now come into view, and dropped back to 0 m (alpha-mobile#715). Once the DEM source has
-// settled, ground without DEM is the flat fallback for tiles that failed, and is 0 m as drawn.
-std::optional<double> groundAlongCenterRay(const RenderTerrain& terrain, const TransformState& state) {
+double groundAlongCenterRay(const RenderTerrain& terrain, const TransformState& state) {
     constexpr double lowestTerrainMeters = -500.0;
     constexpr double highestSearchMeters = 4000.0;
     constexpr int marchSteps = 64;
@@ -80,56 +74,32 @@ std::optional<double> groundAlongCenterRay(const RenderTerrain& terrain, const T
     const double cameraHeight = state.getCameraToCenterDistance() * metresPerPixel * std::cos(pitch);
     const double metresPerDegreeEast = 111195.0 * std::cos(util::deg2rad(center.latitude()));
 
-    const bool demLoading = terrain.isDEMLoading();
-    const auto elevationAt = [&](const LatLng& point) -> std::optional<double> {
-        if (const auto elevation = terrain.findElevationForLatLng(point)) {
-            return elevation;
-        }
-        return demLoading ? std::nullopt : std::optional<double>(0.0);
-    };
-    // How far the ground stands above the line of sight where the line is at `altitude`.
-    const auto groundBelow = [&](double altitude) -> std::optional<double> {
+    const auto groundBelow = [&](double altitude) {
         const double shift = (altitude - centerAltitude) * std::tan(pitch);
         const LatLng point{center.latitude() - shift * std::cos(bearing) / 111195.0,
                            center.longitude() - shift * std::sin(bearing) / metresPerDegreeEast};
-        const auto elevation = elevationAt(point);
-        if (!elevation) {
-            return std::nullopt;
-        }
-        return *elevation - altitude;
+        return terrain.getElevationForLatLng(point) - altitude;
     };
 
     const double top = centerAltitude + std::min(cameraHeight * 0.9, highestSearchMeters);
     const double bottom = std::min(centerAltitude, lowestTerrainMeters);
     double above = top;
-    const auto atTop = groundBelow(above);
-    if (!atTop) {
-        return std::nullopt;
-    }
-    if (*atTop >= 0) {
-        return elevationAt(center);
+    if (groundBelow(above) >= 0) {
+        return terrain.getElevationForLatLng(center);
     }
     for (int step = 1; step <= marchSteps; ++step) {
         const double altitude = top + (bottom - top) * step / marchSteps;
-        const auto ground = groundBelow(altitude);
-        if (!ground) {
-            return std::nullopt;
-        }
-        if (*ground >= 0) {
+        if (groundBelow(altitude) >= 0) {
             double below = altitude;
             for (int i = 0; i < bisectionSteps; ++i) {
                 const double middle = (above + below) / 2;
-                const auto atMiddle = groundBelow(middle);
-                if (!atMiddle) {
-                    return std::nullopt;
-                }
-                (*atMiddle >= 0 ? below : above) = middle;
+                (groundBelow(middle) >= 0 ? below : above) = middle;
             }
             return below;
         }
         above = altitude;
     }
-    return elevationAt(center);
+    return terrain.getElevationForLatLng(center);
 }
 
 } // namespace
@@ -828,29 +798,16 @@ void Renderer::Impl::render(const RenderTree& renderTree, const std::shared_ptr<
     // Report the rendered terrain height under the map centre. Only the render side has the
     // DEM, so this is the channel; whether the camera acts on it is the map's call
     // (Map::setCenterClampedToGround). Gated so a still map does not post a message a frame.
-    bool centerElevationPending = false;
     if (auto* terrain = orchestrator.getRenderTerrain()) {
-        // Nothing to report while the ground it depends on is still loading: the frame that
-        // tile's data triggers samples again.
-        if (const auto centerElevation = groundAlongCenterRay(*terrain, updateParameters->transformState)) {
-            // Reported once it has held for two frames. A height that differs every frame is the
-            // terrain under the centre still loading (or its cover flapping), and acting on each
-            // value moved the camera every frame, which kept the cover flapping.
-            const bool settled = std::abs(*centerElevation - previousCenterElevation) <= 0.25;
-            previousCenterElevation = *centerElevation;
-            if (settled) {
-                centerElevationRetryFrames = 4;
-                if (std::abs(*centerElevation - lastReportedCenterElevation) > 0.25) {
-                    lastReportedCenterElevation = *centerElevation;
-                    observer->onTerrainCenterElevationChanged(*centerElevation);
-                }
-            } else if (centerElevationRetryFrames > 0) {
-                // The second frame may never come on a still map once the DEM tile that changed
-                // the height has loaded, and the camera would wait for the next pan. Ask for it,
-                // a bounded number of times so a height that keeps changing cannot spin.
-                --centerElevationRetryFrames;
-                centerElevationPending = true;
-            }
+        const double centerElevation = groundAlongCenterRay(*terrain, updateParameters->transformState);
+        // Reported once it has held for two frames. A height that differs every frame is the
+        // terrain under the centre still loading (or its cover flapping), and acting on each
+        // value moved the camera every frame, which kept the cover flapping.
+        const bool settled = std::abs(centerElevation - previousCenterElevation) <= 0.25;
+        previousCenterElevation = centerElevation;
+        if (settled && std::abs(centerElevation - lastReportedCenterElevation) > 0.25) {
+            lastReportedCenterElevation = centerElevation;
+            observer->onTerrainCenterElevationChanged(centerElevation);
         }
     }
 
@@ -860,7 +817,7 @@ void Renderer::Impl::render(const RenderTree& renderTree, const std::shared_ptr<
         // budget deferred any new tile, so deferred drapes/tiles catch up progressively even
         // after the interaction stops.
         renderTreeParameters.needsRepaint || drapeWorkDeferred || context.newTileBuildWasDeferred() ||
-            terrainCoverPending || centerElevationPending,
+            terrainCoverPending,
         renderTreeParameters.placementChanged,
         context.threadSafeCopyRenderingStats());
 

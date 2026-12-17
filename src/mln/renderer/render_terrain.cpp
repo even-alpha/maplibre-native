@@ -274,12 +274,11 @@ void RenderTerrain::update(RenderOrchestrator& orchestrator,
         return;
     }
 
-    // Get tiles from the DEM source. None at all (every DEM request failing, or none loaded yet
-    // after a far jump) still meshes the cover below: each tile falls back to a cached ancestor
-    // DEM or the flat placeholder. Returning here kept last frame's drawables on tiles that had
-    // left the cover and gave the new cover none, and the draped layers are drawn only through
-    // those drawables, so the whole map went black (alpha-mobile#715).
+    // Get tiles from the DEM source
     auto renderTiles = demSource->getRawRenderTiles();
+    if (renderTiles->empty()) {
+        return;
+    }
 
     // Cast to LayerGroup for addDrawable
     auto* lg = static_cast<LayerGroup*>(layerGroup.get());
@@ -398,27 +397,6 @@ void RenderTerrain::update(RenderOrchestrator& orchestrator,
             freeDEMArrayLayer(id);
 #endif
             demTextures.erase(id);
-        }
-    }
-
-    // The placeholder encodes sea level in the DEM's encoding, known only once a DEM tile has
-    // decoded; tiles drawn flat on an earlier placeholder are rebuilt with the current one.
-    if (flatTilesUnpackVector != demUnpackVector) {
-        flatTilesUnpackVector = demUnpackVector;
-        for (auto it = tilesWithDrawables.begin(); it != tilesWithDrawables.end();) {
-            if (it->second != 0) {
-                ++it;
-                continue;
-            }
-            const OverscaledTileID flatTile = it->first;
-            const auto isFlatTile = [&](gfx::Drawable& drawable) {
-                return drawable.getTileID() && *drawable.getTileID() == flatTile;
-            };
-            lg->removeDrawablesIf(isFlatTile);
-            if (depthLg && depthLg->removeDrawablesIf(isFlatTile) > 0) {
-                depthDirty = true;
-            }
-            it = tilesWithDrawables.erase(it);
         }
     }
 
@@ -542,8 +520,6 @@ void RenderTerrain::update(RenderOrchestrator& orchestrator,
         }
     }
 
-    updateMinSkirtLength(meshTiles);
-
     // Debug-only, off by default: gate the whole above-ground check (per-frame free-camera +
     // elevation sampling) on the flag so it costs nothing unless explicitly enabled.
     if (updateParameters && updateParameters->debugAboveGroundLog) {
@@ -583,30 +559,6 @@ void RenderTerrain::update(RenderOrchestrator& orchestrator,
         }
     }
 #endif
-}
-
-void RenderTerrain::updateMinSkirtLength(const std::set<UnwrappedTileID>& meshTiles) {
-    // A tile drawn flat on the placeholder DEM (its DEM failed or has not loaded, and no ancestor
-    // is cached) lies at sea level, while a neighbour with DEM stands at its real height. The
-    // default skirt, a fifth of a tile, spans that step only at low zoom; closer in it left a gap
-    // down to the background along the seam. While the mesh holds both kinds of tile, the skirts
-    // reach from the highest ground drawn down to sea level (or from sea level down to the
-    // deepest ground drawn).
-    bool anyFlat = false;
-    double reach = 0.0;
-    for (const auto& unwrapped : meshTiles) {
-        const auto drawn = tilesWithDrawables.find(
-            OverscaledTileID(unwrapped.canonical.z, unwrapped.wrap, unwrapped.canonical));
-        if (drawn == tilesWithDrawables.end()) {
-            continue;
-        }
-        if (drawn->second == 0) {
-            anyFlat = true;
-        } else if (const auto range = rangeCache.rangeUnder(unwrapped.canonical, demUpdateCounter)) {
-            reach = std::max({reach, static_cast<double>(range->max), -static_cast<double>(range->min)});
-        }
-    }
-    minSkirtLength = anyFlat ? static_cast<float>(reach * getExaggeration()) : 0.0f;
 }
 
 void RenderTerrain::logAboveGroundMargin(const TransformState& state) {
@@ -687,13 +639,9 @@ bool RenderTerrain::normalizeTileCoordinates(UnwrappedTileID& tileID, float& x, 
     return true;
 }
 
-float RenderTerrain::getElevation(const UnwrappedTileID& tileID, float x, float y) const {
-    return findElevation(tileID, x, y).value_or(0.0f);
-}
-
-std::optional<float> RenderTerrain::findElevation(const UnwrappedTileID& tileID_, float x, float y) const {
+float RenderTerrain::getElevation(const UnwrappedTileID& tileID_, float x, float y) const {
     if (!demSource) {
-        return std::nullopt;
+        return 0.0f;
     }
 
     UnwrappedTileID tileID = tileID_;
@@ -714,21 +662,21 @@ std::optional<float> RenderTerrain::findElevation(const UnwrappedTileID& tileID_
         }
     }
     if (!demRenderTile) {
-        return std::nullopt;
+        return 0.0f;
     }
 
     const auto& tile = demRenderTile->getTile();
     if (tile.kind != Tile::Kind::RasterDEM) {
-        return std::nullopt;
+        return 0.0f;
     }
     auto* demTile = const_cast<RasterDEMTile*>(static_cast<const RasterDEMTile*>(&tile));
     auto* bucket = demTile->getBucket();
     if (!bucket) {
-        return std::nullopt;
+        return 0.0f;
     }
     const auto& demData = bucket->getDEMData();
     if (!demData.getImagePtr() || demData.dim <= 0) {
-        return std::nullopt;
+        return 0.0f;
     }
 
     // Map the tile-local coordinate into the (possibly ancestor) DEM tile
@@ -759,12 +707,8 @@ float RenderTerrain::getElevationWithExaggeration(const UnwrappedTileID& tileID,
 }
 
 double RenderTerrain::getElevationForLatLng(const LatLng& latLng) const {
-    return findElevationForLatLng(latLng).value_or(0.0);
-}
-
-std::optional<double> RenderTerrain::findElevationForLatLng(const LatLng& latLng) const {
     if (!demSource) {
-        return std::nullopt;
+        return 0.0;
     }
 
     // Sample from the deepest DEM tile that holds data under the point. Sampling at the
@@ -798,7 +742,7 @@ std::optional<double> RenderTerrain::findElevationForLatLng(const LatLng& latLng
         sampleZoom = deepestLoadedZoom;
     }
     if (sampleZoom < 0) {
-        return std::nullopt;
+        return 0.0;
     }
 
     const double n = std::pow(2.0, sampleZoom);
@@ -816,15 +760,7 @@ std::optional<double> RenderTerrain::findElevationForLatLng(const LatLng& latLng
     const UnwrappedTileID sampleTile(static_cast<uint8_t>(sampleZoom), tx, ty);
     const auto localX = static_cast<float>((fx - static_cast<double>(tx)) * util::EXTENT);
     const auto localY = static_cast<float>((fy - static_cast<double>(ty)) * util::EXTENT);
-    const auto elevation = findElevation(sampleTile, localX, localY);
-    if (!elevation) {
-        return std::nullopt;
-    }
-    return static_cast<double>(*elevation * getExaggeration());
-}
-
-bool RenderTerrain::isDEMLoading() const {
-    return demSource && !demSource->isLoaded();
+    return getElevationWithExaggeration(sampleTile, localX, localY);
 }
 
 std::optional<RenderTerrain::TerrainData> RenderTerrain::getTerrainData(const UnwrappedTileID& tileID) const {
@@ -856,22 +792,9 @@ std::optional<RenderTerrain::TerrainData> RenderTerrain::getTerrainData(const Un
 }
 
 const std::shared_ptr<gfx::Texture2D>& RenderTerrain::getPlaceholderDEMTexture(gfx::Context& context) {
-    if (!placeholderDEMTexture || placeholderDEMUnpackVector != demUnpackVector) {
-        // A DEM texel decodes as dot(rgb * 255, unpack.xyz) - unpack.w (dem_texel), so a zeroed
-        // texel is not sea level but -10000 m in Mapbox Terrain-RGB and -32768 m in Terrarium:
-        // a tile drawn on it sank kilometres below the view and showed as a black hole. Encode
-        // 0 m in the source's encoding instead, channel by channel from the most significant.
+    if (!placeholderDEMTexture) {
         auto image = std::make_shared<PremultipliedImage>(Size{1, 1});
-        double remaining = demUnpackVector[3];
-        for (size_t channel = 0; channel < 3; ++channel) {
-            const double scale = demUnpackVector[channel];
-            const double steps = channel < 2 ? std::floor(remaining / scale) : std::round(remaining / scale);
-            const auto value = static_cast<uint8_t>(util::clamp(steps, 0.0, 255.0));
-            image->data[channel] = value;
-            remaining -= value * scale;
-        }
-        image->data[3] = 255;
-        placeholderDEMUnpackVector = demUnpackVector;
+        std::memset(image->data.get(), 0, image->bytes());
         placeholderDEMTexture = context.createTexture2D();
         placeholderDEMTexture->setImage(image);
         placeholderDEMTexture->setSamplerConfiguration({.filter = gfx::TextureFilterType::Nearest,
