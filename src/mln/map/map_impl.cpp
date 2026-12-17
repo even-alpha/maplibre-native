@@ -374,13 +374,7 @@ bool Map::Impl::clampCenterTo(double elevationMeters) {
     const double closer = rise / std::max(std::cos(pitch), 0.05);
     const double remaining = distance - closer;
     if (remaining < distance * 0.05) {
-        // The ground is (nearly) at the eye or above it, so the eye cannot stay where it is. A
-        // close tilted view placed over the flat sea-level placeholder while the DEM failed meets
-        // this when the DEM loads: left there, the eye stayed inside the ground and the map was
-        // black until zoomed out (alpha-mobile#715). Raise the camera with the ground instead,
-        // keeping its distance, pitch and bearing.
-        transform.jumpTo(CameraOptions().withCenterAltitude(elevationMeters));
-        return true;
+        return false; // the ground is (nearly) at the camera: leave it
     }
     const double shift = rise * std::tan(pitch);
     // Towards the camera, which sits opposite the bearing.

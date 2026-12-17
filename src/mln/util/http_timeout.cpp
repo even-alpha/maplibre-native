@@ -33,17 +33,6 @@ Duration errorRetryTimeout(Response::Error::Reason failedRequestReason,
     }
 }
 
-Duration tileErrorRetryTimeout(Response::Error::Reason failedRequestReason,
-                               uint32_t failedRequests,
-                               std::optional<Timestamp> retryAfter) {
-    const Duration timeout = errorRetryTimeout(failedRequestReason, failedRequests, retryAfter);
-    if (failedRequestReason == Response::Error::Reason::Server ||
-        failedRequestReason == Response::Error::Reason::Connection) {
-        return std::min(timeout, maxTileErrorRetryTimeout);
-    }
-    return timeout;
-}
-
 Duration expirationTimeout(std::optional<Timestamp> expires, uint32_t expiredRequests) {
     if (expiredRequests) {
         return Seconds(1u << std::min(expiredRequests - 1, 31u));

@@ -40,24 +40,6 @@ TEST(HttpRetry, RateLimit) {
     ASSERT_EQ(Seconds(5), errorRetryTimeout(Response::Error::Reason::RateLimit, 1, {}));
 }
 
-TEST(HttpRetry, TileRetryIsCappedAfterServerAndConnectionErrors) {
-    // The same back-off as any request while it is short...
-    ASSERT_EQ(Seconds(1), tileErrorRetryTimeout(Response::Error::Reason::Server, 3));
-    ASSERT_EQ(Seconds(16), tileErrorRetryTimeout(Response::Error::Reason::Server, 7));
-    ASSERT_EQ(Seconds(16), tileErrorRetryTimeout(Response::Error::Reason::Connection, 5));
-
-    // ...then never longer than the cap.
-    ASSERT_EQ(maxTileErrorRetryTimeout, tileErrorRetryTimeout(Response::Error::Reason::Server, 8));
-    ASSERT_EQ(maxTileErrorRetryTimeout, tileErrorRetryTimeout(Response::Error::Reason::Server, 50));
-    ASSERT_EQ(maxTileErrorRetryTimeout, tileErrorRetryTimeout(Response::Error::Reason::Connection, 50));
-}
-
-TEST(HttpRetry, TileRetryKeepsOtherErrorsAndRateLimits) {
-    ASSERT_EQ(Duration::max(), tileErrorRetryTimeout(Response::Error::Reason::NotFound, 1));
-    ASSERT_EQ(Duration::max(), tileErrorRetryTimeout(Response::Error::Reason::Other, 1));
-    ASSERT_EQ(Seconds(5), tileErrorRetryTimeout(Response::Error::Reason::RateLimit, 1, {}));
-}
-
 TEST(HttpRetry, ExpiredInitial) {
     // 1 sec timeout
     ASSERT_EQ(Seconds(1), expirationTimeout({util::now() + Seconds(1)}, 0));
