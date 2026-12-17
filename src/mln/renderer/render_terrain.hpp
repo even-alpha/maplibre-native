@@ -153,6 +153,12 @@ public:
     float getElevation(const UnwrappedTileID& tileID, float x, float y) const;
 
     /**
+     * @brief Like getElevation, but tells "no DEM data here" apart from sea level
+     * @return Elevation in meters, or nothing when no loaded DEM tile covers the coordinate
+     */
+    std::optional<float> findElevation(const UnwrappedTileID& tileID, float x, float y) const;
+
+    /**
      * @brief Get elevation with exaggeration applied
      * @param tileID The tile containing the coordinate
      * @param x X coordinate within the tile
@@ -174,9 +180,33 @@ public:
     double getElevationForLatLng(const LatLng& latLng) const;
 
     /**
+     * @brief Like getElevationForLatLng, but tells "no DEM data here" apart from sea level
+     * @return height in metres of the rendered surface, or nothing when no loaded DEM tile
+     * covers the position
+     */
+    std::optional<double> findElevationForLatLng(const LatLng& latLng) const;
+
+    /**
+     * @brief Whether the DEM source still has tiles waiting for their first response
+     *
+     * Ground without DEM data is drawn flat at sea level either way. While this is true that
+     * may be because its tile has not loaded yet, not because it failed.
+     */
+    bool isDEMLoading() const;
+
+    /**
      * @brief Get the terrain exaggeration multiplier
      */
     float getExaggeration() const;
+
+    /**
+     * @brief Metres the tile skirts must at least hang down this frame (exaggeration applied)
+     *
+     * Non-zero while the mesh holds flat placeholder tiles next to tiles drawn from a DEM: the
+     * skirts then have to span the step between sea level and the ground drawn beside it, or the
+     * seam shows the background. 0 otherwise, leaving the default skirt.
+     */
+    float getMinSkirtLength() const { return minSkirtLength; }
 
     /**
      * @brief Get the source ID providing DEM data
@@ -363,6 +393,10 @@ private:
     // Mesh resolution (grid cells per side)
     static constexpr size_t MESH_SIZE = 128;
 
+    // See getMinSkirtLength; recomputed by update() from the tiers the mesh tiles were drawn with.
+    void updateMinSkirtLength(const std::set<UnwrappedTileID>& meshTiles);
+    float minSkirtLength = 0.0f;
+
     // Log the camera eye's clearance over the rendered terrain (throttled), so tests can report
     // when the sea-level-anchored camera dips below terrain (TERRAIN.md Phase 4). See the .cpp.
     void logAboveGroundMargin(const TransformState& state);
@@ -435,8 +469,11 @@ private:
     void updateInstancedDepthUBO(PaintParameters&);
 #endif
 
-    // See getPlaceholderDEMTexture
+    // See getPlaceholderDEMTexture; it holds sea level in the encoding of placeholderDEMUnpackVector
     std::shared_ptr<gfx::Texture2D> placeholderDEMTexture;
+    std::array<float, 4> placeholderDEMUnpackVector{};
+    // The DEM encoding the flat (placeholder) tile drawables were built with
+    std::array<float, 4> flatTilesUnpackVector = demUnpackVector;
 
     // Layer index (terrain renders early in 3D pass, use negative index)
     static constexpr int32_t TERRAIN_LAYER_INDEX = -1000;

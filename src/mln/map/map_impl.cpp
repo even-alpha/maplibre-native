@@ -388,7 +388,14 @@ bool Map::Impl::setCenterAltitudeKeepingView(double altitudeMeters) {
     // camera, rise·tan(pitch) nearer it on the ground.
     const double remaining = distance - risePixels / std::cos(pitch);
     if (remaining < distance * 0.05) {
-        return false; // the ground is (nearly) at the camera: leave it
+        // The ground is (nearly) at the eye or above it, so the eye cannot stay where it is. A
+        // close tilted view placed over the flat sea-level placeholder while the DEM failed meets
+        // this when the DEM loads and the view is anchored on the ground: left there, the eye
+        // stayed inside the ground and the map was black until zoomed out (alpha-mobile#715).
+        // Raise the camera with the ground instead, keeping its distance, pitch and bearing, as
+        // the centre clamp does (clampCenterToTerrain).
+        transform.jumpTo(CameraOptions().withCenterAltitude(altitudeMeters));
+        return true;
     }
     const double shift = risePixels * std::tan(pitch);
     // Towards the camera, which sits opposite the bearing; y grows southwards.
