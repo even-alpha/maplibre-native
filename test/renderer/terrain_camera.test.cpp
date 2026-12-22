@@ -11,10 +11,12 @@
 #include <mln/style/terrain.hpp>
 #include <mln/util/constants.hpp>
 #include <mln/util/image.hpp>
+#include <mln/util/projection.hpp>
 #include <mln/util/run_loop.hpp>
 
 #include <chrono>
 #include <cmath>
+#include <functional>
 #include <map>
 #include <thread>
 
@@ -80,11 +82,8 @@ struct TerrainCameraTest {
     MapAdapter map;
 
     // Continuous runs camera transitions on the clock, for tests that do not render.
-    explicit TerrainCameraTest(MapMode mode = MapMode::Static)
-        : map(frontend,
-              MapObserver::nullObserver(),
-              fileSource,
-              MapOptions().withMapMode(mode).withSize(frontend.getSize())) {
+    explicit TerrainCameraTest(MapMode mode = MapMode::Static, MapObserver& observer = MapObserver::nullObserver())
+        : map(frontend, observer, fileSource, MapOptions().withMapMode(mode).withSize(frontend.getSize())) {
         fileSource->tileResponse = [this](const Resource&) {
             Response res;
             res.data = std::make_shared<std::string>(tile);
@@ -915,7 +914,7 @@ TEST(TerrainCamera, GroundStillLoadingAlongTheLineOfSightLeavesTheCameraWhereItI
     TerrainCameraTest test{MapMode::Continuous};
     test.fileSource->tileResponse = [&](const Resource& resource) -> std::optional<Response> {
         const auto& tile = *resource.tileData;
-        if (tile.z > 0 && tile.x >= (1u << tile.z) / 2) {
+        if (tile.z > 0 && tile.x >= (1 << tile.z) / 2) {
             return std::nullopt; // east of longitude 0: still loading
         }
         Response res;
@@ -973,3 +972,119 @@ TEST(TerrainCamera, AFailingDEMTileIsRequestedOnce) {
         EXPECT_EQ(count, 1) << url << " was requested by more than one tile";
     }
 }
+
+namespace {
+
+// A DEM down to zoom 14, its tiles made from a height function, for terrain shaped around the camera,
+// and a red fill over the whole world draped on it.
+const char* shapedTerrainStyle = R"STYLE({
+  "version": 8,
+  "sources": {
+    "dem": {
+      "type": "raster-dem",
+      "tiles": ["http://example.com/{z}-{x}-{y}.png"],
+      "encoding": "mapbox",
+      "maxzoom": 14,
+      "tileSize": 512
+    },
+    "world": {
+      "type": "geojson",
+      "data": {
+        "type": "Polygon",
+        "coordinates": [[[-180, -85], [180, -85], [180, 85], [-180, 85], [-180, -85]]]
+      }
+    }
+  },
+  "terrain": {"source": "dem", "exaggeration": 1.0},
+  "layers": [{"id": "world", "type": "fill", "source": "world", "paint": {"fill-color": "#ff0000"}}]
+})STYLE";
+
+// A Terrain-RGB tile whose texels are `height` (in metres, at a geographic position) sampled where
+// the terrain reads them: texel i at i / size of the tile.
+std::string makeShapedDEMTile(const Resource::TileData& tile, const std::function<double(const LatLng&)>& height) {
+    constexpr uint32_t size = 256;
+    PremultipliedImage image({size, size});
+    const double scale = std::pow(2.0, tile.z);
+    for (uint32_t row = 0; row < size; ++row) {
+        for (uint32_t column = 0; column < size; ++column) {
+            const Point<double> world{(tile.x + static_cast<double>(column) / size) * util::tileSize_D,
+                                      (tile.y + static_cast<double>(row) / size) * util::tileSize_D};
+            const double meters = height(Projection::unproject(world, scale));
+            const auto value = static_cast<uint32_t>(std::lround((meters + 10000.0) * 10.0));
+            uint8_t* px = image.data.get() + (row * size + column) * 4;
+            px[0] = static_cast<uint8_t>(value >> 16);
+            px[1] = static_cast<uint8_t>(value >> 8);
+            px[2] = static_cast<uint8_t>(value);
+            px[3] = 255;
+        }
+    }
+    return encodePNG(image);
+}
+
+// Metres north of `origin`, along its meridian.
+double metersNorthOf(const LatLng& point, const LatLng& origin) {
+    return (point.latitude() - origin.latitude()) * 111195.0;
+}
+
+// Remembers whether the last frame asked for another one.
+class FrameObserver : public MapObserver {
+public:
+    void onDidFinishRenderingFrame(const RenderFrameStatus& status) override {
+        lastFrameNeedsRepaint = status.needsRepaint;
+        ++frames;
+    }
+    bool lastFrameNeedsRepaint = true;
+    int frames = 0;
+};
+
+} // namespace
+
+// alpha-mobile#715 on a device: on a still close tilted view the centre altitude kept changing
+// and the map never stopped repainting. The clamp followed the height where the line of sight met
+// the ground, and raising the centre raises that line: with a ridge between the camera and the
+// centre the line hit the ridge, the clamp rose to the hit, the line rose with it and hit higher
+// up, until it cleared the ridge and met the ground at the centre, and the clamp dropped back
+// there, round and round. The clamp now holds the ground under the centre, which no raise moves.
+TEST(TerrainCamera, AStillCameraBeforeARidgeSettlesAndStopsRepainting) {
+#if MLN_RENDER_BACKEND_METAL
+    GTEST_SKIP() << "continuous headless rendering stalls on Metal";
+#endif
+    FrameObserver frames;
+    TerrainCameraTest test{MapMode::Continuous, frames};
+    const LatLng center{47.2692, 11.4041};
+    // A 1000 m plateau, and across it, 100 to 250 m south of the centre (between it and the
+    // camera, 540 m south and 311 m above it), a ridge 300 m higher.
+    const auto height = [&](const LatLng& point) {
+        const double north = metersNorthOf(point, center);
+        return (north > -250.0 && north < -100.0) ? plateauMeters + 300.0 : plateauMeters;
+    };
+    test.fileSource->tileResponse = [&](const Resource& resource) {
+        Response res;
+        res.data = std::make_shared<std::string>(makeShapedDEMTile(*resource.tileData, height));
+        return res;
+    };
+    test.map.getStyle().loadJSON(shapedTerrainStyle);
+    test.map.setCenterClampedToGround(true);
+    test.map.jumpTo(CameraOptions().withCenter(center).withZoom(15.0).withPitch(60.0).withBearing(0.0));
+
+    // Loads, then settles: a frame that asks for no other.
+    bool settled = false;
+    for (int i = 0; i < 400 && !settled; ++i) {
+        test.renderFrame();
+        std::this_thread::sleep_for(Milliseconds(10));
+        settled = frames.frames > 0 && !frames.lastFrameNeedsRepaint;
+    }
+    ASSERT_TRUE(settled) << "the map kept repainting, the centre at "
+                         << test.map.getCameraOptions({}).centerAltitude.value_or(0.0) << " m";
+    const double altitude = *test.map.getCameraOptions({}).centerAltitude;
+    EXPECT_NEAR(altitude, plateauMeters, 5.0) << "the centre is on the ground under it";
+
+    // And stays settled.
+    for (int i = 0; i < 20; ++i) {
+        test.renderFrame();
+        std::this_thread::sleep_for(Milliseconds(10));
+        EXPECT_FALSE(frames.lastFrameNeedsRepaint) << "frame " << i;
+        EXPECT_NEAR(*test.map.getCameraOptions({}).centerAltitude, altitude, 0.001) << "frame " << i;
+    }
+}
+

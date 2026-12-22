@@ -353,10 +353,10 @@ void Map::Impl::onDidFinishRenderingMap() {
 
 void Map::Impl::anchorCenterOnTerrain() {
     // The last reported height outlives a removed terrain; the style says whether there is one.
-    if (!style->impl->getTerrain() || std::isnan(terrainCenterElevation)) {
+    if (!style->impl->getTerrain() || std::isnan(terrainLineOfSightElevation)) {
         return;
     }
-    if (setCenterAltitudeKeepingView(terrainCenterElevation)) {
+    if (setCenterAltitudeKeepingView(terrainLineOfSightElevation)) {
         onUpdate();
     }
 }
@@ -469,6 +469,11 @@ void Map::Impl::onTerrainCenterElevationChanged(double elevationMeters) {
     }
 }
 
+void Map::Impl::onTerrainLineOfSightElevationChanged(double elevationMeters) {
+    // Kept for the next gesture's anchor; the clamp follows the height under the centre instead.
+    terrainLineOfSightElevation = elevationMeters;
+}
+
 bool Map::Impl::clampCenterToTerrain(double elevationMeters) {
     // Sub-metre differences are the terrain cover shifting under a camera that just moved,
     // not the ground actually changing height; acting on them would chase itself.
@@ -476,8 +481,11 @@ bool Map::Impl::clampCenterToTerrain(double elevationMeters) {
     if (std::abs(transform.getState().getCenterAltitude() - elevationMeters) < minimumChangeMeters) {
         return false;
     }
-    // Raising the centre onto the terrain moves the orbit plane, not the centre's lng/lat,
-    // so this settles rather than feeding back into the next frame's sample.
+    // Raising the centre onto the terrain moves the orbit plane, not the centre's lng/lat, so the
+    // ground under the centre, which is what the renderer reports here, does not move with it and
+    // this settles in one step. The height where the line of sight meets the ground does move with
+    // it (the line rises with the plane): fed that, the clamp hunted between a ridge in front of
+    // the centre and the ground behind it on a still camera (alpha-mobile#715).
     transform.jumpTo(CameraOptions().withCenterAltitude(elevationMeters));
     return true;
 }

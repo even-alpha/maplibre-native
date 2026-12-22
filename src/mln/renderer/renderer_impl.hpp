@@ -111,12 +111,19 @@ private:
     // point the DEM source is resolved) a bounded number of times so a genuinely empty
     // cover cannot spin forever.
     int terrainCoverRetryFrames = 4;
-    /// Last terrain height reported under the map centre, so an unchanged surface does not
-    /// post an observer message every frame.
-    double lastReportedCenterElevation = 0.0;
-    double previousCenterElevation = 0.0;
-    /// Bounded follow-up frames for a centre height that changed and has not held for the two
-    /// frames it needs before it is reported.
+    /// A terrain height reported to the map: last frame's sample, which the next must match before
+    /// it is reported, and the value last reported, so an unchanged surface does not post an
+    /// observer message every frame.
+    struct TerrainHeightReport {
+        double previous = 0.0;
+        double reported = 0.0;
+    };
+    /// The ground under the map centre, which the centre clamp follows.
+    TerrainHeightReport centerElevationReport;
+    /// Where the line of sight through the centre meets the ground, which the gesture anchor uses.
+    TerrainHeightReport lineOfSightElevationReport;
+    /// Bounded follow-up frames for a height that changed and has not held for the two frames it
+    /// needs before it is reported; refilled once the heights are at rest.
     int centerElevationRetryFrames = 4;
 
     enum class RenderState {

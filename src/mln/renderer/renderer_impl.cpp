@@ -147,10 +147,25 @@ std::set<UnwrappedTileID> modelOverlayTiles(const TransformState& state,
 
 namespace {
 
-// The height where the line of sight through the map centre meets the terrain. The map slides
-// its centre along that line to this height (keeping the view), so reporting the height under
-// the current centre instead made it hop between points on steep ground: each hop moved the
+// The height of the ground under the map centre, which the centre clamp holds the centre at
+// (Map::setCenterClampedToGround). The clamp raises the orbit plane and keeps the centre's lng/lat,
+// so this does not move when the clamp acts on it, and the clamp settles in one step.
+//
+// Nothing while the DEM tile there is still loading; once the DEM source has settled, ground
+// without DEM is the flat fallback for tiles that failed, and is 0 m as drawn.
+std::optional<double> groundUnderCenter(const RenderTerrain& terrain, const TransformState& state) {
+    if (const auto elevation = terrain.findElevationForLatLng(state.getLatLng())) {
+        return elevation;
+    }
+    return terrain.isDEMLoading() ? std::nullopt : std::optional<double>(0.0);
+}
+
+// The height where the line of sight through the map centre meets the terrain, for the gesture
+// anchor (Map::anchorCenterOnTerrain): the anchor slides the centre along that line to this height,
+// keeping the view, so the line stays where it is and so does this. Reporting the height under the
+// current centre instead made the slide hop between points on steep ground: each hop moved the
 // centre onto ground of another height, a cycle that never settled and flipped the tile cover.
+// The clamp must not follow this: it raises the plane, which lifts the line of sight with it.
 //
 // Nothing while the line passes over ground whose DEM tile is still loading. That ground is drawn
 // flat at sea level until it loads, and reading it as 0 m put the meeting point at sea level: a
@@ -980,32 +995,55 @@ void Renderer::Impl::render(const RenderTree& renderTree, const std::shared_ptr<
         terrainCoverRetryFrames = 4;
     }
 
-    // Report the rendered terrain height under the map centre. Only the render side has the
-    // DEM, so this is the channel; whether the camera acts on it is the map's call
-    // (Map::setCenterClampedToGround). Gated so a still map does not post a message a frame.
+    // Report the terrain heights the camera follows: the ground under the centre, for the centre
+    // clamp, and where the line of sight meets the ground, for the gesture anchor. Only the render
+    // side has the DEM, so this is the channel; whether the camera acts on them is the map's call
+    // (Map::setCenterClampedToGround, Map::anchorCenterOnTerrain). Gated so a still map does not
+    // post a message a frame.
     bool centerElevationPending = false;
     if (auto* terrain = orchestrator.getRenderTerrain()) {
-        // Nothing to report while the ground it depends on is still loading: the frame that
-        // tile's data triggers samples again.
-        if (const auto centerElevation = groundAlongCenterRay(*terrain, updateParameters->transformState)) {
-            // Reported once it has held for two frames. A height that differs every frame is the
-            // terrain under the centre still loading (or its cover flapping), and acting on each
-            // value moved the camera every frame, which kept the cover flapping.
-            const bool settled = std::abs(*centerElevation - previousCenterElevation) <= 0.25;
-            previousCenterElevation = *centerElevation;
-            if (settled) {
-                centerElevationRetryFrames = 4;
-                if (std::abs(*centerElevation - lastReportedCenterElevation) > 0.25) {
-                    lastReportedCenterElevation = *centerElevation;
-                    observer->onTerrainCenterElevationChanged(*centerElevation);
+        const TransformState& camera = updateParameters->transformState;
+        bool changing = false;
+        bool reported = false;
+        // Nothing to report while the ground a height depends on is still loading: the frame that
+        // tile's data triggers samples again. Reported once it has held for two frames. A height
+        // that differs every frame is the terrain under it still loading (or its cover flapping),
+        // and acting on each value moved the camera every frame, which kept the cover flapping.
+        const auto report =
+            [&](std::optional<double> height, TerrainHeightReport& last, void (RendererObserver::*notify)(double)) {
+                if (!height) {
+                    return;
                 }
-            } else if (centerElevationRetryFrames > 0) {
-                // The second frame may never come on a still map once the DEM tile that changed
-                // the height has loaded, and the camera would wait for the next pan. Ask for it,
-                // a bounded number of times so a height that keeps changing cannot spin.
+                const bool settled = std::abs(*height - last.previous) <= 0.25;
+                last.previous = *height;
+                if (!settled) {
+                    changing = true;
+                } else if (std::abs(*height - last.reported) > 0.25) {
+                    last.reported = *height;
+                    reported = true;
+                    (observer->*notify)(*height);
+                }
+            };
+        report(groundUnderCenter(*terrain, camera),
+               centerElevationReport,
+               &RendererObserver::onTerrainCenterElevationChanged);
+        report(groundAlongCenterRay(*terrain, camera),
+               lineOfSightElevationReport,
+               &RendererObserver::onTerrainLineOfSightElevationChanged);
+        if (changing) {
+            // The second frame may never come on a still map once the DEM tile that changed a
+            // height has loaded, and the camera would wait for the next pan. Ask for it, a bounded
+            // number of times so a height that keeps changing cannot spin.
+            if (centerElevationRetryFrames > 0) {
                 --centerElevationRetryFrames;
                 centerElevationPending = true;
             }
+        } else if (!reported) {
+            // At rest: every height has held and the map has it. Refilled only here, not on a
+            // report: a report can move the camera, and a height that changes with every move
+            // refilled it on every report, so a still map never stopped repainting
+            // (alpha-mobile#715).
+            centerElevationRetryFrames = 4;
         }
     }
 

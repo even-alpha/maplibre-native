@@ -75,6 +75,11 @@ public:
     /// (Map::setCenterClampedToGround) learns of it here, one frame behind.
     virtual void onTerrainCenterElevationChanged(double /*elevationMeters*/) {}
 
+    /// The height where the line of sight through the map centre meets the terrain changed: where
+    /// Map::anchorCenterOnTerrain slides the centre to, keeping the view. One frame behind, like
+    /// onTerrainCenterElevationChanged.
+    virtual void onTerrainLineOfSightElevationChanged(double /*elevationMeters*/) {}
+
     /// Style is missing an image
     using StyleImageMissingCallback = std::function<void()>;
     virtual void onStyleImageMissing(const std::string&, const StyleImageMissingCallback& done) { done(); }
