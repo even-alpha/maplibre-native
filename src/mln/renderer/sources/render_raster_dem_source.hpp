@@ -7,6 +7,7 @@
 #include <functional>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace mln {
 
@@ -41,7 +42,9 @@ public:
     /// those inside its deepest ancestor that has any, so the whole of the loaded DEM only when
     /// nothing nearer has loaded. It contains the range of every loaded tile inside `id`, and
     /// like getElevationRange it changes only when DEM data arrives. nullopt until a tile has
-    /// loaded.
+    /// loaded, and nullopt (flat, at sea level) for a tile with no loaded DEM inside it that
+    /// lies in or holds a DEM tile that answered without data: the terrain draws that ground
+    /// flat at sea level, and it is no taller than that until its DEM arrives.
     std::optional<Range<int32_t>> getNearbyElevationRange(const CanonicalTileID& id) const;
 
     /// Calls `fn` with every tile the source holds whose DEM data has loaded: in use this frame or
@@ -66,6 +69,10 @@ private:
     void addElevationRange(const CanonicalTileID&, Range<int32_t>);
     /// Forget the ranges of tiles the pyramid no longer holds, in use or in its cache.
     void keepElevationRangesOfHeldTiles();
+    /// Note the held tiles that answered without DEM data (failed, or no content).
+    void noteTilesWithoutData();
+    /// Whether `id` is a tile that answered without data, lies inside one, or holds one.
+    bool touchesTileWithoutData(const CanonicalTileID& id) const;
 
     /// The range of each tile whose data has arrived.
     std::unordered_map<CanonicalTileID, Range<int32_t>> elevationRanges;
@@ -73,6 +80,12 @@ private:
     /// descendants in there: what getNearbyElevationRange reads. They only ever widen, until the
     /// next drop below; the z0 entry spans every kept range of a tile below z0.
     std::unordered_map<CanonicalTileID, Range<int32_t>> descendantElevationRanges;
+    /// Tiles that answered without DEM data and have not had data since; the terrain draws them
+    /// flat at sea level. Like the ranges, an entry changes only when a DEM response arrives,
+    /// not with the tiles the cover asks for, so the covers that read it settle.
+    std::unordered_set<CanonicalTileID> tilesWithoutData;
+    /// Every ancestor of a tile in tilesWithoutData, down to z0.
+    std::unordered_set<CanonicalTileID> ancestorsOfTilesWithoutData;
     /// Entries of the two maps together, some 60 bytes each, so about 0.5 MB at most. Past this
     /// many, the ranges of tiles the pyramid no longer holds are dropped, and the descendant
     /// ranges rebuilt from those it does. Far more than one view loads, ancestors included, so a

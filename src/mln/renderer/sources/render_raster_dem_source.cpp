@@ -58,12 +58,15 @@ void RenderRasterDEMSource::updateInternal(const Tileset& tileset,
                            return std::make_unique<RasterDEMTile>(tileID, baseImpl->id, parameters, tileset, observer_);
                        });
     algorithm::updateTileMasks(tilePyramid.getRenderedTiles());
+    noteTilesWithoutData();
 }
 
 void RenderRasterDEMSource::onTilesetChanged() {
     // The tiles the ranges were decoded from are gone, so the ranges go too.
     elevationRanges.clear();
     descendantElevationRanges.clear();
+    tilesWithoutData.clear();
+    ancestorsOfTilesWithoutData.clear();
 }
 
 std::optional<Range<int32_t>> RenderRasterDEMSource::getElevationRange(const CanonicalTileID& id) const {
@@ -95,6 +98,14 @@ std::optional<Range<int32_t>> RenderRasterDEMSource::getNearbyElevationRange(con
     // Only tiles of a zoom below the tileset's max have loaded descendants.
     const int maxZoom = getCachedTileset()->zoomRange.max;
     for (int z = std::min<int>(id.z, maxZoom - 1); z >= 0; --z) {
+        // Past the tile's own entry, a tile in or over a DEM tile that answered without data
+        // stays flat: the terrain draws that ground at sea level, and the terrain loaded near
+        // it says nothing of it while its DEM fails. Assumed as tall as that terrain, it was
+        // culled from the covers where the mesh draws it at sea level, and the draped map
+        // left a gap there (alpha-mobile#715).
+        if (z < id.z && touchesTileWithoutData(id)) {
+            return std::nullopt;
+        }
         const int dz = id.z - z;
         const auto it = descendantElevationRanges.find(
             CanonicalTileID(static_cast<uint8_t>(z), id.x >> dz, id.y >> dz));
@@ -107,6 +118,17 @@ std::optional<Range<int32_t>> RenderRasterDEMSource::getNearbyElevationRange(con
 
 void RenderRasterDEMSource::addElevationRange(const CanonicalTileID& id, const Range<int32_t> range) {
     elevationRanges.insert_or_assign(id, range);
+
+    // The tile has data now: it is no longer drawn flat.
+    if (tilesWithoutData.erase(id) > 0) {
+        ancestorsOfTilesWithoutData.clear();
+        for (const auto& tile : tilesWithoutData) {
+            for (int z = tile.z - 1; z >= 0; --z) {
+                const int dz = tile.z - z;
+                ancestorsOfTilesWithoutData.emplace(static_cast<uint8_t>(z), tile.x >> dz, tile.y >> dz);
+            }
+        }
+    }
 
     // Widen the descendant range of each ancestor, from the parent up: O(z) per arrival. Every
     // range that went into a tile's entry also went into its parent's, so a parent's entry
@@ -136,6 +158,43 @@ void RenderRasterDEMSource::keepElevationRangesOfHeldTiles() {
     };
     addHeld(tilePyramid.getTiles());
     addHeld(tilePyramid.getCache().getTiles());
+}
+
+void RenderRasterDEMSource::noteTilesWithoutData() {
+    if (tilesWithoutData.size() >= maxElevationRangeEntries) {
+        tilesWithoutData.clear();
+        ancestorsOfTilesWithoutData.clear();
+    }
+    for (const auto& [id, tile] : tilePyramid.getTiles()) {
+        if (!tile->isLoaded() || static_cast<const RasterDEMTile&>(*tile).getBucket() ||
+            !tilesWithoutData.insert(id.canonical).second) {
+            continue;
+        }
+        for (int z = id.canonical.z - 1; z >= 0; --z) {
+            const int dz = id.canonical.z - z;
+            if (!ancestorsOfTilesWithoutData
+                     .emplace(static_cast<uint8_t>(z), id.canonical.x >> dz, id.canonical.y >> dz)
+                     .second) {
+                break;
+            }
+        }
+    }
+}
+
+bool RenderRasterDEMSource::touchesTileWithoutData(const CanonicalTileID& id) const {
+    if (tilesWithoutData.empty()) {
+        return false;
+    }
+    if (ancestorsOfTilesWithoutData.contains(id)) {
+        return true;
+    }
+    for (int z = id.z; z >= 0; --z) {
+        const int dz = id.z - z;
+        if (tilesWithoutData.contains(CanonicalTileID(static_cast<uint8_t>(z), id.x >> dz, id.y >> dz))) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void RenderRasterDEMSource::forEachLoadedTile(const std::function<void(const RasterDEMTile&)>& fn) const {

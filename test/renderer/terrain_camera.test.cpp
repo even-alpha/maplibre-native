@@ -773,6 +773,9 @@ TEST(TerrainCamera, TheMapStillDrawsWhileTheDEMFails) {
         return res;
     };
     test.map.getStyle().loadJSON(drapedFillOverDeepDEMStyle);
+    // Without prefetching: the close view would load the DEM tiles four zooms above it, and the
+    // zoom out would find its centre's DEM tile loaded and drawn in 3D.
+    test.map.setPrefetchZoomDelta(0);
     test.map.setCenterClampedToGround(true);
     const auto render = [&](int frames) {
         for (int i = 0; i < frames; ++i) {
