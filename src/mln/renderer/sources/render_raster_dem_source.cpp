@@ -138,6 +138,19 @@ void RenderRasterDEMSource::keepElevationRangesOfHeldTiles() {
     addHeld(tilePyramid.getCache().getTiles());
 }
 
+void RenderRasterDEMSource::forEachLoadedTile(const std::function<void(const RasterDEMTile&)>& fn) const {
+    const auto visit = [&](const std::map<OverscaledTileID, std::unique_ptr<Tile>>& tiles) {
+        for (const auto& entry : tiles) {
+            const auto& tile = static_cast<const RasterDEMTile&>(*entry.second);
+            if (tile.getBucket()) {
+                fn(tile);
+            }
+        }
+    };
+    visit(tilePyramid.getTiles());
+    visit(tilePyramid.getCache().getTiles());
+}
+
 void RenderRasterDEMSource::onTileChanged(Tile& tile) {
     auto& demtile = static_cast<RasterDEMTile&>(tile);
 

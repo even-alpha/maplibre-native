@@ -4,10 +4,13 @@
 #include <mln/style/sources/tile_source_impl.hpp>
 #include <mln/util/range.hpp>
 
+#include <functional>
 #include <optional>
 #include <unordered_map>
 
 namespace mln {
+
+class RasterDEMTile;
 
 class RenderRasterDEMSource final : public RenderTileSetSource {
 public:
@@ -40,6 +43,11 @@ public:
     /// like getElevationRange it changes only when DEM data arrives. nullopt until a tile has
     /// loaded.
     std::optional<Range<int32_t>> getNearbyElevationRange(const CanonicalTileID& id) const;
+
+    /// Calls `fn` with every tile the source holds whose DEM data has loaded: in use this frame or
+    /// kept in its cache. Unlike the render tiles, which the tile cover picks from the camera, the
+    /// set does not change when the camera moves, only when DEM data arrives or a tile is evicted.
+    void forEachLoadedTile(const std::function<void(const RasterDEMTile&)>& fn) const;
 
 private:
     // RenderTileSetSource overrides

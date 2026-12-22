@@ -72,7 +72,9 @@ public:
 
     /// The rendered terrain height under the map centre changed. Only the render side knows
     /// it - the DEM lives there - so a map that wants its centre to ride the terrain
-    /// (Map::setCenterClampedToGround) learns of it here, one frame behind.
+    /// (Map::setCenterClampedToGround) learns of it here, one frame behind. Where the ground under
+    /// the camera would otherwise reach the camera, the height reported is higher, so that the
+    /// camera riding with the centre clears that ground too.
     virtual void onTerrainCenterElevationChanged(double /*elevationMeters*/) {}
 
     /// The height where the line of sight through the map centre meets the terrain changed: where

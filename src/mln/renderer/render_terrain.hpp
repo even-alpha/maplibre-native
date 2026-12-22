@@ -170,19 +170,25 @@ public:
     /**
      * @brief Exaggerated terrain height under a geographic position
      *
-     * Samples at the depth of the finest DEM tile currently loaded. `getElevation` only
-     * matches a DEM tile that is the sample tile or an ancestor of it, so a fixed sample
-     * zoom silently reads 0 wherever the DEM is loaded deeper than that.
+     * Reads the deepest DEM tile the DEM source holds under the position, drawn this frame or
+     * kept in its cache, so the answer does not depend on the tile cover, which the camera
+     * decides; for the camera to follow the ground. That may be deeper than the mesh draws there,
+     * after zooming out from a closer view whose tiles the source still holds: the height is
+     * then the finer DEM's, within the coarser one's error of the drawn surface.
+     * Where the mesh is drawn flat on the placeholder, the drawn sea level wins over any held tile.
+     *
+     * Texels are read ignoring spikes one texel wide, which public DEM tiles carry as errors; the
+     * mesh still draws them.
      *
      * @param latLng the position to sample
-     * @return height in metres of the rendered surface, or 0 when no DEM covers it
+     * @return height in metres of the terrain, or 0 when no DEM covers it
      */
     double getElevationForLatLng(const LatLng& latLng) const;
 
     /**
      * @brief Like getElevationForLatLng, but tells "no DEM data here" apart from sea level
      * @return height in metres of the rendered surface, or nothing when no loaded DEM tile
-     * covers the position
+     * covers the position or the terrain there is drawn flat on the placeholder
      */
     std::optional<double> findElevationForLatLng(const LatLng& latLng) const;
 

@@ -160,6 +160,44 @@ std::optional<double> groundUnderCenter(const RenderTerrain& terrain, const Tran
     return terrain.isDEMLoading() ? std::nullopt : std::optional<double>(0.0);
 }
 
+// The centre altitude the clamp holds: the ground under the centre, or higher where the ground
+// under the camera would otherwise reach the camera. With the centre on the ground the camera
+// stands cameraHeight above it, and ground rising towards the camera by more than that between the
+// two (a slope steeper than 1/tan(pitch)) puts the camera inside the hill: the map is drawn from
+// inside it and shows black (alpha-mobile#715). The camera then keeps a tenth of its height above
+// the ground under it, as the drawn mesh does not interpolate the DEM exactly as this sample does.
+// The clamp raises the orbit plane, which lifts the camera straight up with it and keeps both
+// lng/lats, so neither sample moves when the clamp acts on this, and it settles in one step.
+std::optional<double> centerAltitudeOnGround(const RenderTerrain& terrain, const TransformState& state) {
+    const auto center = groundUnderCenter(terrain, state);
+    if (!center) {
+        return std::nullopt;
+    }
+    // No relief on Earth reaches 10 km, so a camera that high above the centre clears all of it.
+    constexpr double tallestReliefMeters = 10000.0;
+    const LatLng latLng = state.getLatLng();
+    const double pitch = state.getPitch();
+    const double bearing = -state.getBearing();
+    const double metresPerPixel = Projection::getMetersPerPixelAtLatitude(latLng.latitude(), state.getZoom());
+    const double cameraDistance = state.getCameraToCenterDistance() * metresPerPixel;
+    const double cameraHeight = cameraDistance * std::cos(pitch);
+    if (cameraHeight > tallestReliefMeters) {
+        return center;
+    }
+    // The camera sits opposite the bearing, this far from the centre on the ground: under 120 km
+    // at the steepest pitch, so the point stays well clear of the poles.
+    const double shift = cameraDistance * std::sin(pitch);
+    const LatLng underCamera{
+        latLng.latitude() - shift * std::cos(bearing) / 111195.0,
+        latLng.longitude() - shift * std::sin(bearing) / (111195.0 * std::cos(util::deg2rad(latLng.latitude())))};
+    // No DEM loaded under the camera yet: hold the centre on its ground, and look again once it has.
+    const auto ground = terrain.findElevationForLatLng(underCamera);
+    if (!ground) {
+        return center;
+    }
+    return std::max(*center, *ground - cameraHeight * 0.9);
+}
+
 // The height where the line of sight through the map centre meets the terrain, for the gesture
 // anchor (Map::anchorCenterOnTerrain): the anchor slides the centre along that line to this height,
 // keeping the view, so the line stays where it is and so does this. Reporting the height under the
@@ -1024,7 +1062,7 @@ void Renderer::Impl::render(const RenderTree& renderTree, const std::shared_ptr<
                     (observer->*notify)(*height);
                 }
             };
-        report(groundUnderCenter(*terrain, camera),
+        report(centerAltitudeOnGround(*terrain, camera),
                centerElevationReport,
                &RendererObserver::onTerrainCenterElevationChanged);
         report(groundAlongCenterRay(*terrain, camera),

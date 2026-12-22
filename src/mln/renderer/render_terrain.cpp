@@ -8,6 +8,7 @@
 #include <mln/renderer/render_orchestrator.hpp>
 #include <mln/renderer/render_target.hpp>
 #include <mln/renderer/dem_elevation_provider.hpp>
+#include <mln/renderer/sources/render_raster_dem_source.hpp>
 #include <mln/renderer/paint_parameters.hpp>
 #include <mln/renderer/change_request.hpp>
 #include <mln/renderer/layer_group.hpp>
@@ -50,6 +51,7 @@
 #include <mln/gfx/vertex_attribute.hpp> // VertexAttributeArray for the a_instance attribute
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <functional>
@@ -700,6 +702,81 @@ bool RenderTerrain::normalizeTileCoordinates(UnwrappedTileID& tileID, float& x, 
     return true;
 }
 
+namespace {
+
+// How texels are read for a sample.
+enum class TexelRead {
+    // As stored: what the mesh draws.
+    AsDrawn,
+    // Each texel as the median of the 3x3 texels around it, so a texel or a line of texels one
+    // wide that stands far off its neighbours does not count. Public DEM tiles carry such errors:
+    // the Terrarium z14 tile 14/9803/6599 has a row of about -7,500 m across Mount Meron, at
+    // latitude 33.0. The centre clamp sampled it there, at -1,950 m, and lowered the camera into
+    // the mountain, the map black (alpha-mobile#715). The trench it draws is one texel wide, a few
+    // metres, and the camera has no reason to follow it.
+    IgnoringSpikes,
+};
+
+int32_t medianOfNeighbours(const DEMData& demData, int32_t x, int32_t y) {
+    // DEMData has a one-texel border around 0..dim-1, filled from the neighbouring tiles.
+    const auto clampToBorder = [&](int32_t v) {
+        return std::clamp(v, -1, demData.dim);
+    };
+    std::array<int32_t, 9> values{};
+    size_t i = 0;
+    for (int32_t dy = -1; dy <= 1; ++dy) {
+        for (int32_t dx = -1; dx <= 1; ++dx) {
+            values[i++] = demData.get(clampToBorder(x + dx), clampToBorder(y + dy));
+        }
+    }
+    std::nth_element(values.begin(), values.begin() + 4, values.end());
+    return values[4];
+}
+
+// The DEM height at (x, y) of `tileID`, read from `demTile`, the tile itself or an ancestor of it:
+// bilinear interpolation of its texels, as in maplibre-gl-js Terrain.getDEMElevation.
+std::optional<float> sampleDEM(const RasterDEMTile& demTile,
+                               const CanonicalTileID& demTileID,
+                               const CanonicalTileID& tileID,
+                               float x,
+                               float y,
+                               TexelRead read = TexelRead::AsDrawn) {
+    const auto* bucket = demTile.getBucket();
+    if (!bucket) {
+        return std::nullopt;
+    }
+    const auto& demData = bucket->getDEMData();
+    if (!demData.getImagePtr() || demData.dim <= 0) {
+        return std::nullopt;
+    }
+
+    // Map the tile-local coordinate into the (possibly ancestor) DEM tile
+    const auto off = demSubTileOffset(tileID, demTileID);
+    const float xInDem = (off.dx * util::EXTENT + x) / off.scale;
+    const float yInDem = (off.dy * util::EXTENT + y) / off.scale;
+
+    const float dim = static_cast<float>(demData.dim);
+    const float px = util::clamp(xInDem / util::EXTENT * dim, 0.0f, dim - 1.0f);
+    const float py = util::clamp(yInDem / util::EXTENT * dim, 0.0f, dim - 1.0f);
+    const auto x0 = static_cast<int32_t>(std::floor(px));
+    const auto y0 = static_cast<int32_t>(std::floor(py));
+    const float fx = px - static_cast<float>(x0);
+    const float fy = py - static_cast<float>(y0);
+    const auto texel = [&](int32_t tx, int32_t ty) {
+        return static_cast<float>(read == TexelRead::IgnoringSpikes ? medianOfNeighbours(demData, tx, ty)
+                                                                    : demData.get(tx, ty));
+    };
+    const float tl = texel(x0, y0);
+    const float tr = texel(x0 + 1, y0);
+    const float bl = texel(x0, y0 + 1);
+    const float br = texel(x0 + 1, y0 + 1);
+    const float top = tl + (tr - tl) * fx;
+    const float bottom = bl + (br - bl) * fx;
+    return top + (bottom - top) * fy;
+}
+
+} // namespace
+
 float RenderTerrain::getElevation(const UnwrappedTileID& tileID, float x, float y) const {
     return findElevation(tileID, x, y).value_or(0.0f);
 }
@@ -734,37 +811,7 @@ std::optional<float> RenderTerrain::findElevation(const UnwrappedTileID& tileID_
     if (tile.kind != Tile::Kind::RasterDEM) {
         return std::nullopt;
     }
-    auto* demTile = const_cast<RasterDEMTile*>(static_cast<const RasterDEMTile*>(&tile));
-    auto* bucket = demTile->getBucket();
-    if (!bucket) {
-        return std::nullopt;
-    }
-    const auto& demData = bucket->getDEMData();
-    if (!demData.getImagePtr() || demData.dim <= 0) {
-        return std::nullopt;
-    }
-
-    // Map the tile-local coordinate into the (possibly ancestor) DEM tile
-    const UnwrappedTileID& demTileID = demRenderTile->id;
-    const auto off = demSubTileOffset(tileID.canonical, demTileID.canonical);
-    const float xInDem = (off.dx * util::EXTENT + x) / off.scale;
-    const float yInDem = (off.dy * util::EXTENT + y) / off.scale;
-
-    // Bilinear interpolation of the DEM texels, as in maplibre-gl-js Terrain.getDEMElevation
-    const float dim = static_cast<float>(demData.dim);
-    const float px = util::clamp(xInDem / util::EXTENT * dim, 0.0f, dim - 1.0f);
-    const float py = util::clamp(yInDem / util::EXTENT * dim, 0.0f, dim - 1.0f);
-    const auto x0 = static_cast<int32_t>(std::floor(px));
-    const auto y0 = static_cast<int32_t>(std::floor(py));
-    const float fx = px - static_cast<float>(x0);
-    const float fy = py - static_cast<float>(y0);
-    const float tl = static_cast<float>(demData.get(x0, y0));
-    const float tr = static_cast<float>(demData.get(x0 + 1, y0));
-    const float bl = static_cast<float>(demData.get(x0, y0 + 1));
-    const float br = static_cast<float>(demData.get(x0 + 1, y0 + 1));
-    const float top = tl + (tr - tl) * fx;
-    const float bottom = bl + (br - bl) * fx;
-    return top + (bottom - top) * fy;
+    return sampleDEM(static_cast<const RasterDEMTile&>(tile), demRenderTile->id.canonical, tileID.canonical, x, y);
 }
 
 float RenderTerrain::getElevationWithExaggeration(const UnwrappedTileID& tileID, float x, float y) const {
@@ -776,39 +823,61 @@ double RenderTerrain::getElevationForLatLng(const LatLng& latLng) const {
 }
 
 std::optional<double> RenderTerrain::findElevationForLatLng(const LatLng& latLng) const {
-    if (!demSource) {
+    if (!demSource || demSource->baseImpl->type != style::SourceType::RasterDEM) {
         return std::nullopt;
     }
+    if (std::abs(latLng.latitude()) >= util::LATITUDE_MAX) {
+        return 0.0; // past the edge of the map
+    }
 
-    // Sample as deep as the finest DEM tile loaded: getElevation walks up to the closest
-    // covering ancestor, but never down, so sampling shallower than the DEM reads nothing.
-    int sampleZoom = -1;
-    const auto renderTiles = demSource->getRawRenderTiles();
-    for (const auto& renderTile : *renderTiles) {
-        if (renderTile.getTile().kind == Tile::Kind::RasterDEM) {
-            sampleZoom = std::max(sampleZoom, static_cast<int>(renderTile.id.canonical.z));
+    // The deepest DEM tile under the position among every tile the DEM source holds, drawn this
+    // frame or kept in its cache, not only those it renders. The render tiles are what the tile
+    // cover asked for, and the cover follows the camera: a camera inside the ground has it drop
+    // the DEM tiles that stand wholly above the camera, as their boxes lie above the view, and
+    // that is the very ground the camera is in. Read from the render tiles alone, that ground was
+    // a coarse ancestor's height or nothing, depending on the order the DEM tiles had arrived in,
+    // and the clamp meant to lift the camera out followed it and left it inside, the map black
+    // (alpha-mobile#715).
+    const LatLng wrapped = latLng.wrapped();
+
+    // Where the terrain is drawn flat, on the placeholder because the tile's DEM failed or has not
+    // loaded and no ancestor's is at hand, there is no ground but that flat surface, at sea level:
+    // a DEM tile still held from an earlier view must not lift the camera above it. A tile the
+    // cover dropped is not drawn at all, and that is the case the held tiles are read for.
+    for (const auto& [drawnTile, binding] : tilesWithDrawables) {
+        const auto point = Projection::project(wrapped, drawnTile.canonical.z);
+        if (binding.tier == 0 && std::floor(point.x) == static_cast<double>(drawnTile.canonical.x) &&
+            std::floor(point.y) == static_cast<double>(drawnTile.canonical.y)) {
+            return std::nullopt;
         }
     }
-    if (sampleZoom < 0) {
+
+    const RasterDEMTile* demTile = nullptr;
+    CanonicalTileID demTileID{0, 0, 0};
+    float localX = 0.0f;
+    float localY = 0.0f;
+    static_cast<const RenderRasterDEMSource*>(demSource)->forEachLoadedTile([&](const RasterDEMTile& tile) {
+        const CanonicalTileID& id = tile.id.canonical;
+        if (demTile && id.z <= demTileID.z) {
+            return;
+        }
+        // The int-zoom overload of project() returns tile units directly (0..2^zoom); the
+        // same-named double-scale overload returns pixels. Do not divide by the tile size.
+        const auto point = Projection::project(wrapped, id.z);
+        const double tx = std::floor(point.x);
+        const double ty = std::floor(point.y);
+        if (tx != static_cast<double>(id.x) || ty != static_cast<double>(id.y)) {
+            return;
+        }
+        demTile = &tile;
+        demTileID = id;
+        localX = static_cast<float>((point.x - tx) * util::EXTENT);
+        localY = static_cast<float>((point.y - ty) * util::EXTENT);
+    });
+    if (!demTile) {
         return std::nullopt;
     }
-
-    const double n = std::pow(2.0, sampleZoom);
-    // The int-zoom overload of project() returns tile units directly (0..2^zoom); the
-    // same-named double-scale overload returns pixels. Do not divide by the tile size.
-    const auto point = Projection::project(latLng, sampleZoom);
-    const double fx = point.x;
-    const double fy = point.y;
-    const auto tx = static_cast<int64_t>(std::floor(fx));
-    const auto ty = static_cast<int64_t>(std::floor(fy));
-    if (ty < 0 || static_cast<double>(ty) >= n) {
-        return 0.0; // past a pole
-    }
-
-    const UnwrappedTileID sampleTile(static_cast<uint8_t>(sampleZoom), tx, ty);
-    const auto localX = static_cast<float>((fx - static_cast<double>(tx)) * util::EXTENT);
-    const auto localY = static_cast<float>((fy - static_cast<double>(ty)) * util::EXTENT);
-    const auto elevation = findElevation(sampleTile, localX, localY);
+    const auto elevation = sampleDEM(*demTile, demTileID, demTileID, localX, localY, TexelRead::IgnoringSpikes);
     if (!elevation) {
         return std::nullopt;
     }
