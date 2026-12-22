@@ -153,6 +153,12 @@ public:
     float getElevation(const UnwrappedTileID& tileID, float x, float y) const;
 
     /**
+     * @brief Like getElevation, but tells "no DEM data here" apart from sea level
+     * @return Elevation in meters, or nothing when no loaded DEM tile covers the coordinate
+     */
+    std::optional<float> findElevation(const UnwrappedTileID& tileID, float x, float y) const;
+
+    /**
      * @brief Get elevation with exaggeration applied
      * @param tileID The tile containing the coordinate
      * @param x X coordinate within the tile
@@ -164,19 +170,49 @@ public:
     /**
      * @brief Exaggerated terrain height under a geographic position
      *
-     * Samples at the depth of the finest DEM tile currently loaded. `getElevation` only
-     * matches a DEM tile that is the sample tile or an ancestor of it, so a fixed sample
-     * zoom silently reads 0 wherever the DEM is loaded deeper than that.
+     * Reads the deepest DEM tile the DEM source holds under the position, drawn this frame or
+     * kept in its cache, so the answer does not depend on the tile cover, which the camera
+     * decides; for the camera to follow the ground. That may be deeper than the mesh draws there,
+     * after zooming out from a closer view whose tiles the source still holds: the height is
+     * then the finer DEM's, within the coarser one's error of the drawn surface.
+     * Where the mesh is drawn flat on the placeholder, the drawn sea level wins over any held tile.
+     *
+     * Texels are read ignoring spikes one texel wide, which public DEM tiles carry as errors; the
+     * mesh still draws them.
      *
      * @param latLng the position to sample
-     * @return height in metres of the rendered surface, or 0 when no DEM covers it
+     * @return height in metres of the terrain, or 0 when no DEM covers it
      */
     double getElevationForLatLng(const LatLng& latLng) const;
+
+    /**
+     * @brief Like getElevationForLatLng, but tells "no DEM data here" apart from sea level
+     * @return height in metres of the rendered surface, or nothing when no loaded DEM tile
+     * covers the position or the terrain there is drawn flat on the placeholder
+     */
+    std::optional<double> findElevationForLatLng(const LatLng& latLng) const;
+
+    /**
+     * @brief Whether the DEM source still has tiles waiting for their first response
+     *
+     * Ground without DEM data is drawn flat at sea level either way. While this is true that
+     * may be because its tile has not loaded yet, not because it failed.
+     */
+    bool isDEMLoading() const;
 
     /**
      * @brief Get the terrain exaggeration multiplier
      */
     float getExaggeration() const;
+
+    /**
+     * @brief Metres the tile skirts must at least hang down this frame (exaggeration applied)
+     *
+     * Non-zero while the mesh holds flat placeholder tiles next to tiles drawn from a DEM: the
+     * skirts then have to span the step between sea level and the ground drawn beside it, or the
+     * seam shows the background. 0 otherwise, leaving the default skirt.
+     */
+    float getMinSkirtLength() const { return minSkirtLength; }
 
     /**
      * @brief Get the source ID providing DEM data
@@ -363,6 +399,10 @@ private:
     // Mesh resolution (grid cells per side)
     static constexpr size_t MESH_SIZE = 128;
 
+    // See getMinSkirtLength; recomputed by update() from the tiers the mesh tiles were drawn with.
+    void updateMinSkirtLength(const std::set<UnwrappedTileID>& meshTiles);
+    float minSkirtLength = 0.0f;
+
     // Log the camera eye's clearance over the rendered terrain (throttled), so tests can report
     // when the sea-level-anchored camera dips below terrain (TERRAIN.md Phase 4). See the .cpp.
     void logAboveGroundMargin(const TransformState& state);
@@ -435,8 +475,11 @@ private:
     void updateInstancedDepthUBO(PaintParameters&);
 #endif
 
-    // See getPlaceholderDEMTexture
+    // See getPlaceholderDEMTexture; it holds sea level in the encoding of placeholderDEMUnpackVector
     std::shared_ptr<gfx::Texture2D> placeholderDEMTexture;
+    std::array<float, 4> placeholderDEMUnpackVector{};
+    // The DEM encoding the flat (placeholder) tile drawables were built with
+    std::array<float, 4> flatTilesUnpackVector = demUnpackVector;
 
     // Layer index (terrain renders early in 3D pass, use negative index)
     static constexpr int32_t TERRAIN_LAYER_INDEX = -1000;

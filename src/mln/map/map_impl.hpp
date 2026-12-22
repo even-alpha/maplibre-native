@@ -65,6 +65,7 @@ public:
     void onWillStartRenderingMap() final;
     void onDidFinishRenderingMap() final;
     void onTerrainCenterElevationChanged(double elevationMeters) final;
+    void onTerrainLineOfSightElevationChanged(double elevationMeters) final;
     void onStyleImageMissing(const std::string&, const std::function<void()>&) final;
     void onRemoveUnusedStyleImages(const std::vector<std::string>&) final;
     void onRegisterShaders(gfx::ShaderRegistry&) final;
@@ -126,8 +127,12 @@ public:
     /// pans. Opt in with Map::setCenterClampedToGround until it is applied during render
     /// setup instead, the way GL JS's recalculateZoomAndCenter is.
     bool centerClampedToGround = false;
-    /// Terrain height under the centre, as the renderer last reported it (NaN until then).
+    /// Terrain height under the centre, as the renderer last reported it (NaN until then): what
+    /// the clamp holds the centre at.
     double terrainCenterElevation = std::numeric_limits<double>::quiet_NaN();
+    /// Where the line of sight through the centre meets the terrain, as the renderer last
+    /// reported it (NaN until then): what anchorCenterOnTerrain slides the centre to.
+    double terrainLineOfSightElevation = std::numeric_limits<double>::quiet_NaN();
     void anchorCenterOnTerrain();
     /// Slides the centre along the line of sight to `altitudeMeters`, the zoom following, so the
     /// camera stays where it is. False, changing nothing, when there was nothing to move, the line
